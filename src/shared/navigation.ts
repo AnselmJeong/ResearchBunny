@@ -34,6 +34,8 @@ const viewSchema = z.object({
   sort: z.enum(["rank", "similarity", "year", "citations"]).catch("rank"),
   searchSort: z.enum(["relevance", "citations", "year"]).default("relevance"),
   semantic: z.boolean().default(false),
+  // The search box asks PubMed instead of the view's own source: the shelf, or OpenAlex in 문헌 탐색.
+  pubmed: z.boolean().default(false),
   filtersOpen: z.boolean().default(false),
   limit: z.number().int().min(1).max(500).default(50),
   offset: z.number().int().min(0).default(0),

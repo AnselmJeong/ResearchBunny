@@ -1,4 +1,5 @@
 // Adapted from ResearchBunny: app-owned scholarly retrieval.
+import { AppError } from "../../shared/types";
 import type { FetchLike, WebSearchResult } from "./web-search";
 
 const EUTILS_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
@@ -78,7 +79,8 @@ function extractAbstract(xml: string): string {
     .join(" ");
 }
 
-function extractAuthors(xml: string): string[] {
+/** "Last, Fore" for a citation line; "Fore Last" is how OpenAlex names authors in the library. */
+function extractAuthors(xml: string, order: "citation" | "display" = "citation"): string[] {
   return Array.from(xml.matchAll(/<Author(?:\s[^>]*)?>([\s\S]*?)<\/Author>/gi))
     .map((match) => {
       const block = match[1];
@@ -86,7 +88,9 @@ function extractAuthors(xml: string): string[] {
       if (collective) return collective;
       const lastName = firstTag(block, "LastName");
       const foreName = firstTag(block, "ForeName") || firstTag(block, "Initials");
-      return [lastName, foreName].filter(Boolean).join(", ");
+      return order === "display"
+        ? [foreName, lastName].filter(Boolean).join(" ")
+        : [lastName, foreName].filter(Boolean).join(", ");
     })
     .filter(Boolean);
 }
@@ -99,6 +103,46 @@ function extractDoi(record: string): string {
   return decodeXml(articleId?.[1] ?? electronicId?.[1] ?? "");
 }
 
+/** DateCompleted and DateRevised come first in the record; their years are not the publication year. */
+function publicationYear(article: string): string {
+  const published = /<PubDate>[\s\S]*?<\/PubDate>/i.exec(article)?.[0] ?? "";
+  return firstTag(published, "Year")
+    || firstTag(published, "MedlineDate").match(/\d{4}/)?.[0]
+    || firstTag(/<ArticleDate[\s\S]*?<\/ArticleDate>/i.exec(article)?.[0] ?? "", "Year");
+}
+
+/** A PubMed record as the library stores a paper: for papers OpenAlex has not indexed yet. */
+export interface PubMedRecord {
+  pmid: string;
+  title: string;
+  /** "Fore Last", as OpenAlex names them. */
+  authors: string[];
+  year: number | null;
+  journal: string;
+  doi: string;
+  abstract: string;
+}
+
+export function parsePubMedRecords(xml: string): PubMedRecord[] {
+  return Array.from(xml.matchAll(/<PubmedArticle(?:\s[^>]*)?>([\s\S]*?)<\/PubmedArticle>/gi))
+    .flatMap((match): PubMedRecord[] => {
+      const article = match[1];
+      const pmid = firstTag(article, "PMID");
+      const title = firstTag(article, "ArticleTitle");
+      if (!pmid || !title) return [];
+      const year = Number(publicationYear(article));
+      return [{
+        pmid,
+        title,
+        authors: extractAuthors(article, "display"),
+        year: Number.isInteger(year) && year > 0 ? year : null,
+        journal: firstTag(article, "Title"),
+        doi: extractDoi(article),
+        abstract: extractAbstract(article),
+      }];
+    });
+}
+
 export function parsePubMedXml(xml: string): WebSearchResult[] {
   return Array.from(xml.matchAll(/<PubmedArticle(?:\s[^>]*)?>([\s\S]*?)<\/PubmedArticle>/gi))
     .map((match): WebSearchResult | null => {
@@ -109,11 +153,7 @@ export function parsePubMedXml(xml: string): WebSearchResult[] {
 
       const authors = extractAuthors(article);
       const journal = firstTag(article, "Title");
-      // DateCompleted and DateRevised come first in the record; their years are not the publication year.
-      const published = /<PubDate>[\s\S]*?<\/PubDate>/i.exec(article)?.[0] ?? "";
-      const year = firstTag(published, "Year")
-        || firstTag(published, "MedlineDate").match(/\d{4}/)?.[0]
-        || firstTag(/<ArticleDate[\s\S]*?<\/ArticleDate>/i.exec(article)?.[0] ?? "", "Year");
+      const year = publicationYear(article);
       const doi = extractDoi(article);
       const abstract = extractAbstract(article);
       const citation = [authors.slice(0, 4).join("; "), year, journal]
@@ -213,6 +253,70 @@ export async function fetchPubMedByIds(
   });
   if (!response.ok) throw new Error(`PubMed fetch error: HTTP ${response.status}`);
   return parsePubMedXml(await response.text()).slice(0, maxResults);
+}
+
+/** The most PMIDs one OpenAlex `pmid:` filter takes, so one PubMed result page is one OpenAlex call. */
+export const PUBMED_PAGE = 100;
+
+/** NCBI answers 429 past its rate; the run pauses and can resume instead of failing. */
+function pubmedFailure(status: number, what: string): AppError {
+  return status === 429
+    ? new AppError("RATE_LIMIT", "PubMed 요청 한도에 걸렸습니다. 잠시 뒤 재개하세요.", true)
+    : new AppError("PUBMED", `PubMed ${what}에 실패했습니다 (HTTP ${status}). 잠시 뒤 다시 시도하세요.`, true);
+}
+
+/**
+ * One page of a PubMed search: PMIDs in PubMed's order (Best Match, or newest first)
+ * and how many records match the whole query.
+ */
+export async function searchPubMedPage(
+  query: string,
+  page: { start: number; size?: number; sort?: "relevance" | "pub_date" },
+  options: PubMedRequestOptions = {},
+): Promise<{ ids: string[]; total: number }> {
+  const params = new URLSearchParams({
+    db: "pubmed",
+    term: query,
+    retmode: "json",
+    retstart: String(Math.max(0, Math.floor(page.start))),
+    retmax: String(Math.max(1, Math.min(PUBMED_PAGE, page.size ?? PUBMED_PAGE))),
+    sort: page.sort ?? "relevance",
+    tool: "ResearchBunny",
+  });
+  addApiKey(params, options.apiKey);
+  await reserveRequest(options);
+  const response = await (options.fetchFn ?? fetch)(`${EUTILS_BASE}/esearch.fcgi?${params}`, {
+    headers: { "User-Agent": USER_AGENT },
+    signal: options.signal,
+  });
+  if (!response.ok) throw pubmedFailure(response.status, "검색");
+  const payload = await response.json() as { esearchresult?: { count?: string; idlist?: string[]; ERROR?: string } };
+  const result = payload.esearchresult;
+  if (!result || result.ERROR)
+    throw new AppError("PUBMED", "PubMed가 이 검색식을 읽지 못했습니다. 따옴표·괄호·필드 태그를 확인하세요.");
+  const ids = (result.idlist ?? []).filter((id) => /^\d+$/.test(id));
+  return { ids, total: Number(result.count) || ids.length };
+}
+
+/** Full records by PMID, 200 per request, for papers OpenAlex has not indexed. */
+export async function fetchPubMedRecords(
+  ids: string[],
+  options: PubMedRequestOptions = {},
+): Promise<PubMedRecord[]> {
+  const records: PubMedRecord[] = [];
+  const all = Array.from(new Set(ids.filter((id) => /^\d+$/.test(id))));
+  for (let i = 0; i < all.length; i += 200) {
+    const params = new URLSearchParams({ db: "pubmed", id: all.slice(i, i + 200).join(","), rettype: "abstract", retmode: "xml", tool: "ResearchBunny" });
+    addApiKey(params, options.apiKey);
+    await reserveRequest(options);
+    const response = await (options.fetchFn ?? fetch)(`${EUTILS_BASE}/efetch.fcgi?${params}`, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: options.signal,
+    });
+    if (!response.ok) throw pubmedFailure(response.status, "서지 조회");
+    records.push(...parsePubMedRecords(await response.text()));
+  }
+  return records;
 }
 
 /** Abstracts by PMID, 200 records per request; records without one are left out. */

@@ -142,7 +142,7 @@ export class Service {
       enabled: () => !!this.shelf.root(),
       search: async (query, limit, signal) => (await this.shelfQueries.search(query, { limit, signal })).hits,
       similar: (ids, limit, signal) => this.similarInShelf(ids, limit, signal),
-    });
+    }, { apiKey: () => this.secrets.pubmed });
     this.links = new Links(this.db, this.oa, new LinkedDiscoveries(this.db), {
       enabled: () => !!this.shelf.root(),
       similar: async (workId, limit, otherFolders, signal) => {

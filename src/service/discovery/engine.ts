@@ -14,6 +14,7 @@ import {
 } from "../../shared/types";
 import {
   arxivDoi,
+  blankWork,
   normalizeArxiv,
   normalizeDoi,
   normalizePmid,
@@ -24,6 +25,8 @@ import {
 import type { Input } from "../../shared/contracts";
 import type { AIProvider } from "../providers/openai";
 import type { ShelfHit } from "../../shared/shelf";
+import { fetchPubMedRecords, PUBMED_PAGE, searchPubMedPage, type PubMedRecord } from "../search/pubmed-search";
+import type { FetchLike } from "../search/web-search";
 /** Local shelf lookups. They never call an API, so they sit outside the 40-call budget. */
 export interface ShelfSource {
   enabled(): boolean;
@@ -31,6 +34,25 @@ export interface ShelfSource {
   similar(ids: string[], limit: number, signal: AbortSignal): Promise<ShelfHit[]>;
 }
 const SHELF_ORIGIN = "내 서고";
+const PUBMED_ORIGIN = "PubMed 검색";
+/** NCBI E-utilities for the PubMed search: the user's key (3 → 10 requests a second) and a fetch tests replace. */
+export interface PubMedAccess {
+  apiKey(): string | undefined;
+  fetchFn?: FetchLike;
+}
+/** A paper OpenAlex has not indexed yet (often days-old), kept from PubMed's own record. */
+const fromPubMed = (r: PubMedRecord): Work => blankWork({
+  pmid: r.pmid,
+  doi: normalizeDoi(r.doi),
+  title: r.title,
+  authors: r.authors,
+  year: r.year,
+  venue: r.journal,
+  abstract: r.abstract || null,
+  url: `https://pubmed.ncbi.nlm.nih.gov/${r.pmid}/`,
+  source: "pubmed",
+  raw: r.abstract ? { abstractSource: "pubmed" } : {},
+});
 const chunks = <T>(items: T[], size: number): T[][] =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) =>
     items.slice(i * size, (i + 1) * size),
@@ -50,6 +72,7 @@ export class Discovery {
     private ai?: AIProvider,
     private ld = new LinkedDiscoveries(library),
     private shelf?: ShelfSource,
+    private pubmed: PubMedAccess = { apiKey: () => undefined },
   ) {}
   start(input: Input<"startRun">): Run {
     this.library.project(input.projectId);
@@ -111,6 +134,18 @@ export class Discovery {
       run.maxCalls = 0;
       run.phase = "collect";
       run.rankingVersion = "shelf-v1";
+    } else if (input.mode === "search" && input.source === "pubmed") {
+      // PubMed reads PMIDs and DOIs as search terms, so identifiers need no OpenAlex lookup here.
+      run.source = "pubmed";
+      run.tasks = [{
+        kind: "pubmed",
+        query: input.query,
+        origin: PUBMED_ORIGIN,
+        cursor: "0",
+        // PubMed sorts by Best Match or date; it has no citation counts to sort by.
+        ...(input.sort === "year" ? { sort: "pub_date" } : {}),
+      }];
+      run.phase = "collect";
     } else if (input.mode === "search") {
       const identifier =
         normalizeOpenAlex(input.query) || normalizeDoi(input.query) ||
@@ -175,7 +210,7 @@ export class Discovery {
           if (next) { task.size = next; task.done = false; }
         }
       for (const task of run.tasks)
-        if (task.cursor && ["cites", "search"].includes(task.kind))
+        if (task.cursor && ["cites", "search", "pubmed"].includes(task.kind))
           task.done = false;
     }
     run.maxCalls = run.calls + 40;
@@ -250,8 +285,9 @@ export class Discovery {
   async fetchTask(
     task: Task,
     signal: AbortSignal,
-    onCall: () => void,
+    onCall: (provider?: string) => void,
   ): Promise<Page> {
+    if (task.kind === "pubmed") return this.pubmedPage(task, signal, onCall);
     if (task.kind === "lookup")
       return this.oa.lookup(task.query!, signal, onCall);
     if (task.kind === "pmidBatch")
@@ -282,6 +318,33 @@ export class Discovery {
       signal,
       onCall,
     );
+  }
+  /**
+   * One PubMed result page, in PubMed's order. OpenAlex fills in each paper (citations, references)
+   * in one call; papers it has not indexed yet come from PubMed's own records.
+   */
+  private async pubmedPage(task: Task, signal: AbortSignal, onCall: (provider?: string) => void): Promise<Page> {
+    const options = { apiKey: this.pubmed.apiKey(), signal, fetchFn: this.pubmed.fetchFn };
+    const start = Number(task.cursor) || 0;
+    onCall("pubmed");
+    const { ids, total } = await searchPubMedPage(task.query!, { start, size: PUBMED_PAGE, sort: task.sort === "pub_date" ? "pub_date" : "relevance" }, options);
+    const fetchedAt = now();
+    const cursor = ids.length && start + ids.length < total ? String(start + ids.length) : null;
+    if (!ids.length) return { works: [], cursor, total, cached: false, fetchedAt };
+    const found = await this.oa.page({ filter: `pmid:${ids.join("|")}`, per_page: String(PUBMED_PAGE) }, signal, () => onCall());
+    const byPmid = new Map(found.works.flatMap((w) => { const pmid = pmidOf(w); return pmid ? [[pmid, w] as const] : []; }));
+    const missing = ids.filter((id) => !byPmid.has(id));
+    // A paper already in the library keeps its record; a PubMed stub would overwrite its fields.
+    for (const id of missing) {
+      const known = this.library.findIdentifier("pmid", id);
+      if (known) byPmid.set(id, this.library.get(known));
+    }
+    const unknown = missing.filter((id) => !byPmid.has(id));
+    if (unknown.length) {
+      onCall("pubmed");
+      for (const record of await fetchPubMedRecords(unknown, options)) byPmid.set(record.pmid, fromPubMed(record));
+    }
+    return { works: ids.flatMap((id) => byPmid.get(id) ?? []), cursor, total, cached: false, fetchedAt };
   }
   async execute(id: string) {
     const controller = new AbortController();
@@ -407,7 +470,7 @@ export class Discovery {
         }
         let page: Awaited<ReturnType<Discovery["fetchTask"]>>;
         try {
-          page = task.pendingPage || (await this.fetchTask(task, signal, () => onCall()));
+          page = task.pendingPage || (await this.fetchTask(task, signal, onCall));
         } catch (error) {
           // A seed OpenAlex has not indexed yet stays unresolved; it must not fail the run on every resume.
           if (task.kind === "lookup" && task.seedId && !signal.aborted && error instanceof AppError && ["NOT_FOUND", "PROVIDER_SCHEMA"].includes(error.code)) {

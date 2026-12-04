@@ -4011,6 +4011,10 @@ html[data-theme="dark"] .selection-bar .primary {
 }
 .search-scope.local { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
 .search-scope > span { overflow: hidden; text-overflow: ellipsis; }
+/* The chip switches where the search goes (서고 or OpenAlex ↔ PubMed), so it answers the pointer. */
+button.search-scope { min-height: 0; }
+button.search-scope:hover { background: var(--soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); }
+button.search-scope.local:hover { background: var(--accent-soft); }
 .search-form .search-clear { min-height: 0; padding: 4px; }
 @container (max-width: 520px) {
   .search-form kbd { display: none; }
