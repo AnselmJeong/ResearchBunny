@@ -52,6 +52,7 @@ import {
   LibraryBig,
   WifiOff,
   GitBranch,
+  Globe,
 } from "lucide-react";
 import type {
   Snapshot,
@@ -61,6 +62,7 @@ import type {
   DiscoveryMode,
   Run,
   LibraryState,
+  SearchSource,
 } from "../shared/types";
 import { DEFAULT_FILTERS } from "../shared/types";
 import { filterConditions } from "../shared/domain";
@@ -130,6 +132,9 @@ const MODES: Record<DiscoveryMode, string> = {
   commonCiting: "공통 후속 연구",
   ai: "핵심 논문 추천",
 };
+/** A run's name in its title, its trail and the recent runs; a PubMed search says where it looked. */
+const runLabel = (run: Run) =>
+  run.import ? "PDF 가져오기" : run.source === "pubmed" ? "PubMed 검색 결과" : MODES[run.mode];
 const READ = {
   unread: "미열람",
   planned: "읽을 예정",
@@ -195,6 +200,8 @@ export function App() {
       "relevance",
     ),
     [semantic, setSemantic] = useState(false),
+    // The search box's chip, switched to PubMed: off 내 서고 in the shelf, off OpenAlex in 문헌 탐색.
+    [pubmed, setPubmed] = useState(false),
     // The shelf search lists papers or the passages of their PDFs; the choice is remembered.
     [shelfMode, setShelfMode] = useState<ShelfMode>(() => {
       try { const saved = localStorage.getItem("researchbunny.shelfMode"); return saved === "passages" || saved === "answer" ? saved : "papers"; } catch { return "papers"; }
@@ -273,6 +280,7 @@ export function App() {
     sort,
     searchSort,
     semantic,
+    pubmed,
     filtersOpen,
     limit,
     offset,
@@ -304,6 +312,7 @@ export function App() {
     setSort(v.sort);
     setSearchSort(v.searchSort);
     setSemantic(v.semantic);
+    setPubmed(v.pubmed);
     setFiltersOpen(v.filtersOpen);
     setLimit(v.limit);
     setOffset(v.offset);
@@ -511,6 +520,7 @@ export function App() {
     sort,
     searchSort,
     semantic,
+    pubmed,
     filtersOpen,
     limit,
     offset,
@@ -871,11 +881,14 @@ export function App() {
       // An import's query is a label ("PDF 가져오기 (n개)"), not a search term.
       ...(run.import ? {} : { query: run.query }),
       selected: fallbackSelection,
+      // A PubMed search's chip stays on PubMed, so searching again asks PubMed.
+      pubmed: run.source === "pubmed",
     });
   };
-  const discover = async (mode: DiscoveryMode, ids?: string[], shelfOnly = false) => {
+  /** `search` names a search's terms and source; without it a search asks OpenAlex for the 문헌 탐색 box's query. */
+  const discover = async (mode: DiscoveryMode, ids?: string[], shelfOnly = false, search?: { query: string; source: SearchSource }) => {
     if (discoveryStarting.current || busy || active || (mode === "search" && searchPending)) return;
-    if (mode === "search" && !query.trim()) return;
+    if (mode === "search" && !(search?.query ?? query).trim()) return;
     discoveryStarting.current = true;
     setStartingDiscovery(mode);
     try {
@@ -906,12 +919,13 @@ export function App() {
         const r = await window.bunny.startRun({
           projectId,
           mode,
-          query: query || snapshot?.seeds?.question || "",
+          query: search?.query || query || snapshot?.seeds?.question || "",
           ids: mode === "search" || mode === "ai" ? [] : startIds,
           filters: nextFilters,
           sort: searchSort,
           semantic,
           shelfOnly,
+          source: search?.source ?? "openalex",
           parentId:
             scope === "run" && !["search", "ai"].includes(mode)
               ? scopeId || undefined
@@ -986,9 +1000,7 @@ export function App() {
   const title = genealogy ? genealogy.title :
     scope === "run"
       ? currentRun
-        ? currentRun.import
-          ? "PDF 가져오기"
-          : MODES[currentRun.mode]
+        ? runLabel(currentRun)
         : "문헌 탐색"
       : scope === "collection"
         ? snapshot?.collections.find((c) => c.id === scopeId)?.name || "컬렉션"
@@ -1453,7 +1465,7 @@ export function App() {
                   </div>
                   </div>
                 </div>
-                {/* The view's main search, under its title: OpenAlex in 문헌 탐색, the shelf's ranked search, or a word filter elsewhere. */}
+                {/* The view's main search, under its title: OpenAlex or PubMed in 문헌 탐색, the shelf's ranked search (or PubMed), or a word filter elsewhere. */}
                 {scope === "run" ? (
                   <div className="search-section">
                     <form
@@ -1461,15 +1473,23 @@ export function App() {
                       role="search"
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void discover("search").catch(onError);
+                        void discover("search", undefined, false, { query, source: pubmed ? "pubmed" : "openalex" }).catch(onError);
                       }}
                     >
                       <Search size={20} aria-hidden="true" />
-                      <span className="search-scope" data-help="OpenAlex에서 찾습니다. 서고에 이미 있는 논문에는 결과에 서고 배지가 붙습니다. 서고 안에서 찾으려면 사이드바에서 서고를 고르세요.">OpenAlex</span>
+                      {/* The chip names where the search goes; pressing it switches OpenAlex and PubMed. */}
+                      <button type="button" className="search-scope"
+                        aria-label={pubmed ? "검색 범위 PubMed · 눌러서 OpenAlex로 바꾸기" : "검색 범위 OpenAlex · 눌러서 PubMed로 바꾸기"}
+                        data-help={pubmed
+                          ? "PubMed 전체에서 찾습니다. 영어 검색어와 PMID·DOI, PubMed 검색식을 읽습니다. 서고에 이미 있는 논문에는 결과에 서고 배지가 붙습니다. 누르면 OpenAlex에서 찾습니다."
+                          : "OpenAlex에서 찾습니다. 서고에 이미 있는 논문에는 결과에 서고 배지가 붙습니다. 서고 안에서 찾으려면 사이드바에서 서고를 고르세요. 누르면 PubMed에서 찾습니다."}
+                        onClick={() => setPubmed((on) => !on)}>
+                        {pubmed ? "PubMed" : "OpenAlex"}
+                      </button>
                       <input
                         ref={searchInput}
-                        aria-label="OpenAlex에서 논문 검색"
-                        placeholder="연구 주제, 제목, DOI, arXiv, PMID로 논문 찾기"
+                        aria-label={pubmed ? "PubMed에서 논문 검색" : "OpenAlex에서 논문 검색"}
+                        placeholder={pubmed ? "연구 주제, 키워드, PMID, DOI로 PubMed 검색" : "연구 주제, 제목, DOI, arXiv, PMID로 논문 찾기"}
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                       />
@@ -1498,21 +1518,22 @@ export function App() {
                             }
                           >
                             <option value="relevance">검색 관련순</option>
-                            <option value="citations">피인용수순</option>
+                            <option value="citations" disabled={pubmed}>피인용수순</option>
                             <option value="year">최신순</option>
                           </select>
                         </label>
                         <label className="check">
                           <input
                             type="checkbox"
-                            checked={semantic}
+                            checked={semantic && !pubmed}
+                            disabled={pubmed}
                             onChange={(e) => setSemantic(e.target.checked)}
                           />
                           의미 검색
                         </label>
                         <span className="search-provider">
-                          OpenAlex
-                          {!snapshot.settings.openalexConfigured && (
+                          {pubmed ? "PubMed" : "OpenAlex"}
+                          {!pubmed && !snapshot.settings.openalexConfigured && (
                             <button
                               className="text-button"
                               onClick={() => setDialog("settings")}
@@ -1551,21 +1572,33 @@ export function App() {
                         e.preventDefault();
                         // Read the field itself: Enter can commit a Hangul syllable in the same keystroke.
                         const field = e.currentTarget.elements.namedItem("q") as HTMLInputElement;
+                        // With 내 서고 switched off the box asks PubMed; the results open in 문헌 탐색.
+                        if (pubmed) {
+                          const text = field.value.trim();
+                          if (text) void discover("search", undefined, false, { query: text, source: "pubmed" }).catch(onError);
+                          return;
+                        }
                         setLocalQuery(field.value.trim());
                         setOffset(0);
                       }}
                     >
-                      {loading && shelfSearch ? <LoaderCircle size={20} className="spin" aria-hidden="true" /> : <Search size={20} aria-hidden="true" />}
-                      <span className="search-scope local" title={title}
-                        data-help="서고 안에서만 찾습니다. 제목·초록의 의미가 가까운 논문을 관련도순으로 보여 주며 한국어 질의도 됩니다. 단어가 들어 있는지로 거르려면 필터의 포함어를 쓰세요.">
-                        <LibraryBig size={13} aria-hidden="true" />
-                        <span>{shelfScopeAll ? "내 서고" : title}</span>
-                      </span>
+                      {(pubmed ? searchPending : loading && shelfSearch) ? <LoaderCircle size={20} className="spin" aria-hidden="true" /> : <Search size={20} aria-hidden="true" />}
+                      {/* The chip names where the search goes; pressing it switches the shelf and PubMed. */}
+                      {/* No title: the tooltip would put a folder's name back on the PubMed chip; the help names the folder. */}
+                      <button type="button" className={`search-scope${pubmed ? "" : " local"}`}
+                        aria-label={pubmed ? "검색 범위 PubMed · 눌러서 내 서고로 바꾸기" : `검색 범위 ${shelfScopeAll ? "내 서고" : title} · 눌러서 PubMed로 바꾸기`}
+                        data-help={pubmed
+                          ? "PubMed 전체에서 찾습니다. 결과는 문헌 탐색에 열리고, 서고에 이미 있는 논문에는 서고 배지가 붙습니다. PubMed는 영어 검색어와 PMID·DOI, PubMed 검색식을 읽습니다. 누르면 서고 안에서 찾습니다."
+                          : `${shelfScopeAll ? "서고" : `'${title}' 폴더`} 안에서만 찾습니다. 제목·초록의 의미가 가까운 논문을 관련도순으로 보여 주며 한국어 질의도 됩니다. 단어가 들어 있는지로 거르려면 필터의 포함어를 쓰세요. 누르면 PubMed 전체에서 찾습니다.`}
+                        onClick={() => setPubmed((on) => !on)}>
+                        {pubmed ? <Globe size={13} aria-hidden="true" /> : <LibraryBig size={13} aria-hidden="true" />}
+                        <span>{pubmed ? "PubMed" : shelfScopeAll ? "내 서고" : title}</span>
+                      </button>
                       <input
                         ref={searchInput}
                         name="q"
-                        aria-label={shelfScopeAll ? "서고에서 의미로 검색" : `${title}에서 의미로 검색`}
-                        placeholder={shelfScopeAll ? "서고 전체에서 주제·질문으로 검색" : "이 폴더에서 주제·질문으로 검색"}
+                        aria-label={pubmed ? "PubMed에서 논문 검색" : shelfScopeAll ? "서고에서 의미로 검색" : `${title}에서 의미로 검색`}
+                        placeholder={pubmed ? "PubMed 전체에서 주제·키워드·PMID로 검색" : shelfScopeAll ? "서고 전체에서 주제·질문으로 검색" : "이 폴더에서 주제·질문으로 검색"}
                         value={searchDraft}
                         onChange={(e) => setSearchDraft(e.target.value)}
                         onKeyDown={(e) => {
@@ -1583,9 +1616,12 @@ export function App() {
                         </button>
                       )}
                       <kbd>⌘ K</kbd>
-                      <button className="primary" type="submit" data-help="입력한 주제·질문과 뜻이 가까운 서고 논문을 관련도순으로 찾습니다.">
-                        검색
-                        <ArrowRight size={15} aria-hidden="true" />
+                      <button className="primary" type="submit"
+                        disabled={pubmed && (busy || startingDiscovery !== null || !!active || searchPending)}
+                        aria-busy={pubmed && searchPending}
+                        data-help={pubmed ? "PubMed에서 찾아 문헌 탐색에 결과를 엽니다." : "입력한 주제·질문과 뜻이 가까운 서고 논문을 관련도순으로 찾습니다."}>
+                        {pubmed && searchPending ? "검색 중…" : "검색"}
+                        {pubmed && searchPending ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <ArrowRight size={15} aria-hidden="true" />}
                       </button>
                     </form>
                   </div>
@@ -1688,7 +1724,7 @@ export function App() {
                               }
                             >
                               {index + 1}.{" "}
-                              {r.import ? "PDF 가져오기" : MODES[r.mode]}
+                              {runLabel(r)}
                             </button>
                           </span>
                         ))}
@@ -2135,7 +2171,7 @@ export function App() {
                         <ArrowUpRight size={12} />
                       </button>
                       {startScreen && <RecentRuns runs={explorationRuns}
-                        label={(run) => run.import ? "PDF 가져오기" : MODES[run.mode]}
+                        label={runLabel}
                         onOpen={(run) => openRun(run)} />}
                     </div>
                   ) : view === "list" ? (

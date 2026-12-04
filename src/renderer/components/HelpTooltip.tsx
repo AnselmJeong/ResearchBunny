@@ -135,7 +135,7 @@ export function HelpTooltip() {
             (target.matches(":hover") ||
               target.contains(document.activeElement))
           )
-            setTip({ target, text });
+            setTip({ target, text: target.dataset.help || text });
         },
         event.type === "focusin" ? 0 : 400,
       );
@@ -181,6 +181,16 @@ export function HelpTooltip() {
       window.removeEventListener("resize", hide);
     };
   }, []);
+  // A toggle's help changes when it is pressed (the search box's 내 서고 ↔ PubMed chip); follow it while shown.
+  useEffect(() => {
+    if (!tip) return;
+    const observer = new MutationObserver(() => {
+      const text = tip.target.dataset.help;
+      if (text && text !== tip.text) setTip({ target: tip.target, text });
+    });
+    observer.observe(tip.target, { attributes: true, attributeFilter: ["data-help"] });
+    return () => observer.disconnect();
+  }, [tip]);
   useLayoutEffect(() => {
     if (!tip || !box.current) return;
     const target = tip.target;

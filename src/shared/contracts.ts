@@ -287,6 +287,8 @@ export const schemas = {
     parentId: id.optional(),
     semantic: z.boolean().default(false),
     shelfOnly: z.boolean().default(false),
+    /** A search's source; other modes follow citations and ignore it. */
+    source: z.enum(["openalex", "pubmed"]).default("openalex"),
   }),
   controlRun: z.object({
     runId: id,

@@ -211,7 +211,7 @@ export const DEFAULT_FILTERS: Filters = {
   shelf: "all",
 };
 export interface Task {
-  kind: "lookup" | "batch" | "search" | "cites" | "linked" | "pmidBatch" | "shelf";
+  kind: "lookup" | "batch" | "search" | "cites" | "linked" | "pmidBatch" | "shelf" | "pubmed";
   size?: LinkedSize;
   ids?: string[];
   query?: string;
@@ -240,8 +240,12 @@ export interface LinkedNeighbor {
   genes: string[];
   chemicals: string[];
 }
+/** Where a keyword search looks: OpenAlex, or PubMed with OpenAlex filling in each paper. */
+export type SearchSource = "openalex" | "pubmed";
 export interface Run {
   linked?: Record<string, Record<string, LinkedNeighbor>>;
+  /** Set on a search run that asked PubMed; others asked OpenAlex. */
+  source?: "pubmed";
   linkedFailures?: Record<string, string>;
   id: string;
   projectId: string;
