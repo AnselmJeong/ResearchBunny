@@ -1,6 +1,12 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
-import { analyze, areaTargets, backwardCounts, backwardLists, isHub, specificity } from "../../src/service/discovery/structure";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { analyze, areaTargets, backwardCounts, backwardLists, isHub, monthsSince, specificity } from "../../src/service/discovery/structure";
+import { Discovery } from "../../src/service/discovery/engine";
+import { Library } from "../../src/service/db/database";
+import { OpenAlex } from "../../src/service/providers/openalex";
 import { blankWork, conditionReasons } from "../../src/shared/domain";
 import { DEFAULT_FILTERS, type Evidence, type Work, type WorkView } from "../../src/shared/types";
 
@@ -70,3 +76,82 @@ test("a co-citation counts for less when the paper is cited everywhere", () => {
   // A seed cited 8,000 times makes 60,000 a peer, not a hub.
   assert.equal(isHub(hub, [work("S2", [], { citations: 8000 })]), false);
 });
+
+const AT = Date.parse("2026-12-01");
+const dated = (months: number) => ({ raw: { publication_date: new Date(AT - months * 30.44 * 86400000).toISOString().slice(0, 10) } });
+
+test("foundations are co-cited and still used, or older papers a quarter of the recent area cites", () => {
+  const { seed, refs } = field();
+  // F1 is co-cited by all six lists; F2 by four; C is an old classic only the recent area cites.
+  const f1 = work("F1", [], { citations: 900, ...dated(120) });
+  const f2 = work("F2", [], { citations: 50, ...dated(100) });
+  const classic = work("C", [], { citations: 4000, ...dated(200) });
+  const recent = Array.from({ length: 12 }, (_, i) => work(`N${i}`, ["S", "F2", ...(i < 4 ? ["F1"] : []), ...(i < 5 ? ["C"] : [])], dated(3 + i)));
+  const s = analyze([seed], [...refs, f1, f2, classic, ...recent], AT);
+  assert.equal(s.recent, 12);
+  // F2 has too few citations to be a foundation, however co-cited.
+  assert.deepEqual(new Map([...s.foundations.values()].map((f) => [f.id, f.path])), new Map([[f1.id, "cocited"], [classic.id, "consensus"]]));
+  assert.equal(s.foundations.get(f1.id)!.cited, 5);
+  assert.equal(s.foundations.get(f1.id)!.usage.support, 4);
+  assert.equal(Math.round(monthsSince(recent[0], AT)!), 3);
+});
+
+test("papers the counts point at but the run has not fetched are queued", () => {
+  const { seed, refs } = field();
+  const s = analyze([seed], refs, AT);
+  // F1 is cited by five of six lists; F2 by four: both above the 3-list bar.
+  assert.deepEqual(s.pending, ["F1", "F2"]);
+});
+
+/** OpenAlex answering openalex: and cites: filters and lookups from a table of raw works. */
+function openalex(records: Record<string, Record<string, unknown>>, requests: string[] = []) {
+  const raw = (id: string) => ({ id: `https://openalex.org/${id}`, title: id, type: "article", publication_year: 2015, cited_by_count: 300, referenced_works: [], ...records[id], ...(records[id]?.referenced_works ? { referenced_works: (records[id].referenced_works as string[]).map((r) => `https://openalex.org/${r}`) } : {}) });
+  return async (input: Parameters<typeof fetch>[0]) => {
+    const u = new URL(String(input));
+    const filter = u.searchParams.get("filter") || "";
+    requests.push(filter || u.pathname);
+    let ids: string[] = [];
+    if (filter.startsWith("openalex:")) ids = filter.slice(9).split("|").filter((id) => records[id]);
+    else if (filter.startsWith("cites:")) {
+      const cited = filter.slice(6).split(",")[0];
+      ids = Object.keys(records).filter((id) => (records[id].referenced_works as string[] | undefined)?.includes(cited));
+    }
+    const results = ids.map(raw);
+    return Response.json({ results, meta: { count: results.length, next_cursor: null } });
+  };
+}
+async function withEngine(records: Record<string, Record<string, unknown>>, fn: (db: Library, d: Discovery, requests: string[]) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "researchbunny-structure-"));
+  const db = new Library(join(root, "library"));
+  const requests: string[] = [];
+  try {
+    await fn(db, new Discovery(db, new OpenAlex(db, () => undefined, openalex(records, requests)), () => {}), requests);
+  } finally {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+async function finished(d: Discovery, db: Library, id: string) {
+  for (let i = 0; i < 2000 && d.active.has(id); i++) await Bun.sleep(5);
+  return db.run(id);
+}
+
+test("a references run fetches the foundations its references share and marks them", () =>
+  withEngine({
+    W11: { referenced_works: ["W100", "W21"] },
+    W12: { referenced_works: ["W100", "W22"] },
+    W13: { referenced_works: ["W100", "W23"] },
+    W100: { title: "Shared foundation", cited_by_count: 2000, publication_year: 2005 },
+  }, async (db, d, requests) => {
+    const seed = db.upsert(blankWork({ openalex: "W0", title: "Seed", references: ["W11", "W12", "W13"], related: [] })).work;
+    const run = d.start({ projectId: db.projects()[0].id, mode: "references", query: "", ids: [seed.id], filters: DEFAULT_FILTERS });
+    const done = await finished(d, db, run.id);
+    assert.equal(done.status, "completed", done.message);
+    assert(requests.includes("openalex:W100"), requests.join("\n"));
+    const f1 = db.candidates(run.id).find((e) => e.work.openalex === "W100")!;
+    assert.equal(f1.evidence.structure?.role, "foundation");
+    assert.match(f1.evidence.reasons[0], /^기반 문헌 · 출발 문헌 쪽 참고문헌 목록 3\/4개가 인용/);
+    assert.match(done.message, /기반 문헌 1/);
+    // Ranked first: the map's papers lead the list.
+    assert.equal(db.candidates(run.id)[0].work.openalex, "W100");
+  }));

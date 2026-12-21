@@ -68,7 +68,7 @@ export function areaTargets(seeds: Work[], lists: Work[], counts: Map<string, nu
 export interface AreaCheck {
   /** How many of the area's co-citations the paper cites. */
   coupling: number;
-  /** False when the check does not apply: a seed, a seed's own reference, or no reference list. */
+  /** False when the check does not apply: a seed, a seed's own reference, one of the area's papers, a foundation, or no reference list. */
   checked: boolean;
 }
 
@@ -78,27 +78,165 @@ export function areaCheck(work: Work, seeds: Work[], area: Set<string>): AreaChe
     !area.size ||
     work.references === null ||
     seeds.some((s) => s.id === work.id) ||
-    // The seeds' authors chose their references; they are in the field by definition.
-    (!!work.openalex && refs.has(work.openalex));
+    // The seeds' authors chose their references, and the area's own papers are what it is
+    // made of: both are in the field by definition.
+    (!!work.openalex && (refs.has(work.openalex) || area.has(work.openalex)));
   const coupling = (work.references || []).filter((r) => area.has(r)).length;
   return { coupling, checked: !exempt };
+}
+
+const MONTH = 30.44 * 86400000;
+/** Months since publication: OpenAlex's date when there is one, else July of the year. */
+export function monthsSince(work: Work, at = Date.now()): number | null {
+  const date = typeof work.raw?.publication_date === "string" ? Date.parse(work.raw.publication_date) : NaN;
+  const t = Number.isFinite(date) ? date : work.year ? Date.UTC(work.year, 6, 1) : NaN;
+  return Number.isFinite(t) ? Math.max(0, (at - t) / MONTH) : null;
+}
+
+/** The window of the "recent area": what the field's papers of the last 30 months cite. */
+export const RECENT_MONTHS = 30;
+const AREA_CAP = 1000;
+
+/**
+ * The recent area: papers of the last 30 months with a reference list that cite a seed, or cite
+ * at least two of the field's common references.
+ */
+export function recentArea(seeds: Work[], pool: Work[], checks: Map<string, AreaCheck>, at = Date.now()): Work[] {
+  const own = new Set(seeds.map((s) => s.openalex).filter(Boolean));
+  const seedIds = new Set(seeds.map((s) => s.id));
+  return pool
+    .map((w) => ({ w, months: monthsSince(w, at) }))
+    .filter(({ w, months }) =>
+      months !== null && months <= RECENT_MONTHS && !seedIds.has(w.id) && !!w.references?.length &&
+      (w.references.some((r) => own.has(r)) || (checks.get(w.id)?.coupling ?? 0) >= 2))
+    .sort((a, b) => a.months! - b.months!)
+    .slice(0, AREA_CAP)
+    .map(({ w }) => w);
+}
+
+/** How many recent area papers cite a paper, against how many were published after it. */
+export interface Usage {
+  support: number;
+  eligible: number;
+  /** support / eligible, with eligible floored at 10 so 2 of 3 does not read as 67%. */
+  share: number;
+}
+
+/** The recent area indexed once per ranking: its papers' ages, and who cites what. */
+export class AreaIndex {
+  /** Ages of the area's papers, youngest first. */
+  private ages: number[];
+  private citers = new Map<string, number[]>();
+  constructor(public papers: Work[], private at = Date.now()) {
+    this.ages = papers.map((w) => monthsSince(w, at) ?? Infinity).sort((a, b) => a - b);
+    for (const w of papers) {
+      const m = monthsSince(w, at) ?? Infinity;
+      for (const r of new Set(w.references)) {
+        const list = this.citers.get(r);
+        if (list) list.push(m);
+        else this.citers.set(r, [m]);
+      }
+    }
+  }
+  get size() { return this.papers.length; }
+  /** Area papers citing each paper, for the ones the run has not fetched. */
+  supports() { return new Map([...this.citers].map(([id, ages]) => [id, ages.length])); }
+  usage(target: Work): Usage {
+    const months = monthsSince(target, this.at);
+    // Only papers published after the target could cite it.
+    const younger = (m: number) => months === null || m < months;
+    let eligible = 0;
+    while (eligible < this.ages.length && younger(this.ages[eligible])) eligible++;
+    const support = (target.openalex ? this.citers.get(target.openalex) || [] : []).filter(younger).length;
+    return { support, eligible, share: support / Math.max(10, eligible) };
+  }
+}
+
+export const FOUNDATION_CAP = 12;
+/** A foundation is cited by at least 3 of the lists and a tenth of them. */
+export const foundationThreshold = (lists: number) => Math.max(3, Math.ceil(lists * 0.1));
+const MIN_FOUNDATION_CITATIONS = 100;
+
+export interface Foundation {
+  id: string;
+  /** How many reference lists of the seeds and their references cite it, of how many. */
+  cited: number;
+  lists: number;
+  usage: Usage;
+  path: "cocited" | "consensus";
+  strength: number;
+}
+
+/**
+ * What the field builds on, two ways: (a) co-cited by the seeds and their references, and still
+ * cited by 5% of the recent area; or (b) older than the window and cited by a quarter of it.
+ * The recent-area confirmation is skipped when fewer than 10 area papers have reference lists.
+ */
+export function foundations(seeds: Work[], pool: Work[], lists: number, counts: Map<string, number>, area: AreaIndex, at = Date.now()): Foundation[] {
+  const seedIds = new Set(seeds.map((s) => s.id));
+  const min = foundationThreshold(lists);
+  const found: Foundation[] = [];
+  for (const w of pool) {
+    if (seedIds.has(w.id) || !w.openalex || (w.citations ?? 0) < MIN_FOUNDATION_CITATIONS) continue;
+    const cited = counts.get(w.openalex) || 0;
+    const use = area.usage(w);
+    const months = monthsSince(w, at);
+    const cocited = lists >= 3 && cited >= min && (area.size < 10 || (use.share >= 0.05 && use.support >= 3));
+    const consensus = months !== null && months > RECENT_MONTHS && use.eligible >= 10 && use.share >= 0.25 && use.support >= 3;
+    if (!cocited && !consensus) continue;
+    found.push({
+      id: w.id, cited, lists, usage: use,
+      path: cocited ? "cocited" : "consensus",
+      strength: ((lists ? cited / lists : 0) + use.share) * specificity(w.citations),
+    });
+  }
+  return found.sort((a, b) => b.strength - a.strength || a.id.localeCompare(b.id)).slice(0, FOUNDATION_CAP);
+}
+
+/** At most this many unfetched papers are fetched to be judged, in one OpenAlex call. */
+export const PENDING_CAP = 100;
+const PENDING_EACH = 40;
+
+/**
+ * Papers the counts point at that the run has not fetched, so their citations and dates are
+ * unknown: the most co-cited, then the most cited by the recent area.
+ */
+export function pending(pool: Work[], lists: number, counts: Map<string, number>, area: AreaIndex): string[] {
+  const have = new Set(pool.map((w) => w.openalex).filter(Boolean));
+  const min = foundationThreshold(lists);
+  const backward = lists >= 3
+    ? [...counts].filter(([id, k]) => k >= min && !have.has(id)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, PENDING_EACH).map(([id]) => id)
+    : [];
+  const forward = [...area.supports()].filter(([id, k]) => k >= 3 && !have.has(id)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, PENDING_EACH).map(([id]) => id);
+  return [...new Set([...backward, ...forward])].slice(0, PENDING_CAP);
 }
 
 export interface Structure {
   lists: number;
   area: string[];
   checks: Map<string, AreaCheck>;
+  recent: number;
+  foundations: Map<string, Foundation>;
+  pending: string[];
 }
 
-export function analyze(seeds: Work[], pool: Work[]): Structure {
+export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure {
   const lists = backwardLists(seeds, pool);
   const counts = backwardCounts(lists, seeds);
   const citations = new Map(pool.flatMap((w) => (w.openalex ? [[w.openalex, w.citations] as const] : [])));
   const area = areaTargets(seeds, lists, counts, (id) => specificity(citations.get(id)));
   const set = new Set(area);
+  const checks = new Map(pool.map((w) => [w.id, areaCheck(w, seeds, set)]));
+  const recent = new AreaIndex(recentArea(seeds, pool, checks, at), at);
+  const found = foundations(seeds, pool, lists.length, counts, recent, at);
+  // A foundation is what the field cites, not a paper that must cite the field.
+  for (const f of found) checks.set(f.id, { ...checks.get(f.id)!, checked: false });
   return {
     lists: lists.length,
     area,
-    checks: new Map(pool.map((w) => [w.id, areaCheck(w, seeds, set)])),
+    checks,
+    recent: recent.size,
+    foundations: new Map(found.map((f) => [f.id, f])),
+    pending: pending(pool, lists.length, counts, recent),
   };
 }

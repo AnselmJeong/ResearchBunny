@@ -11,6 +11,8 @@ import {
   type AppEvent,
   type Work,
   type LinkedSize,
+  type StructureRole,
+  STRUCTURE_ROLES,
 } from "../../shared/types";
 import {
   arxivDoi,
@@ -64,6 +66,14 @@ const INITIAL_QUERIES = 3;
 const LINKED_SIZES: LinkedSize[] = [20, 50, 100, 200];
 /** Modes that start from seeds, where the citation structure around them can be read. */
 const STRUCTURAL = ["related", "references", "commonReferences", "citedBy", "commonCiting"];
+/** A paper with a part in the map ranks a little higher, so the map's papers lead the list. */
+const ROLE_BONUS: Record<StructureRole, number> = { foundation: 0.08, followup: 0.06, latest: 0.06 };
+/** "기반 문헌 6 · 최신 주목 3": the map's sections in the completion message. */
+const structureSummary = (run: Run) => {
+  const counts = run.structure?.counts || {};
+  const parts = (Object.keys(STRUCTURE_ROLES) as StructureRole[]).filter((r) => counts[r]).map((r) => `${STRUCTURE_ROLES[r]} ${counts[r]}`);
+  return parts.length ? ` · ${parts.join(" · ")}` : "";
+};
 export const linkedBoost = (score: number, seeds: number) =>
   Math.min(0.20, Math.max(0, score - 0.60) * 1.5) + Math.min(0.05, Math.max(0, seeds - 1) * 0.025);
 export class Discovery {
@@ -215,6 +225,8 @@ export class Discovery {
       for (const task of run.tasks)
         if (task.cursor && ["cites", "search", "pubmed"].includes(task.kind))
           task.done = false;
+      // New papers bring new counts; what they point at is looked at again.
+      if (run.structure) run.structure.planned = false;
     }
     run.maxCalls = run.calls + 40;
     run.maxCandidates = run.count + (run.mode === "ai" ? 500 : 1000);
@@ -420,6 +432,7 @@ export class Discovery {
             this.library.saveRun(run);
             continue;
           }
+          if (this.planStructure(run)) continue;
           if (run.phase === "hydrate") {
             await this.fillSeedQueries(run, signal);
             run.tasks.push(...this.makeTasks(run));
@@ -559,7 +572,7 @@ export class Discovery {
         (id) => !this.library.get(id).openalex,
       ).length;
       run.status = "completed";
-      run.message = `${run.count}편 확인${run.tasks.some((t) => t.cursor || (this.library.pref<boolean>("linkedDiscoveries") === true && t.kind === "linked" && (t.size || 20) < 200)) ? " · 추가 조회할 결과가 있습니다." : ""}${run.ai?.partial ? " · 후보 상한 내 부분 결과" : ""}${unresolved ? ` · 식별자 없는 출발 문헌 ${unresolved}편은 미조회` : ""}${run.ai?.identityConflicts ? ` · 식별자 충돌 ${run.ai.identityConflicts}건 제외` : ""}${Object.keys(run.linkedFailures || {}).length ? ` · PubMed 의미 이웃 미조회 ${Object.keys(run.linkedFailures!).length}편` : ""}${run.ai?.seedQueryError ? " · 연구 질문을 검색어로 바꾸지 못해 seed 제목으로 검색" : ""}`;
+      run.message = `${run.count}편 확인${run.tasks.some((t) => t.cursor || (this.library.pref<boolean>("linkedDiscoveries") === true && t.kind === "linked" && (t.size || 20) < 200)) ? " · 추가 조회할 결과가 있습니다." : ""}${run.ai?.partial ? " · 후보 상한 내 부분 결과" : ""}${unresolved ? ` · 식별자 없는 출발 문헌 ${unresolved}편은 미조회` : ""}${run.ai?.identityConflicts ? ` · 식별자 충돌 ${run.ai.identityConflicts}건 제외` : ""}${Object.keys(run.linkedFailures || {}).length ? ` · PubMed 의미 이웃 미조회 ${Object.keys(run.linkedFailures!).length}편` : ""}${run.ai?.seedQueryError ? " · 연구 질문을 검색어로 바꾸지 못해 seed 제목으로 검색" : ""}${structureSummary(run)}`;
     } catch (error) {
       const e = error instanceof AppError ? error : null;
       run.status = signal.aborted
@@ -579,6 +592,21 @@ export class Discovery {
       this.active.delete(id);
       this.emit({ type: "changed", runId: id });
     }
+  }
+  /**
+   * Once collecting is done, fetch the papers the citation counts point at but the run has not
+   * seen, so the foundations and latest papers among them can be judged. One OpenAlex call.
+   */
+  private planStructure(run: Run): boolean {
+    if (run.phase !== "collect" || !STRUCTURAL.includes(run.mode) || run.rankingVersion === "shelf-v1" || run.structure?.planned)
+      return false;
+    const basis = run.inputIds.map((id) => this.library.get(id));
+    const s = analyze(basis, this.library.candidates(run.id).map((e) => e.work));
+    if (s.pending.length)
+      run.tasks.push({ kind: "batch", ids: s.pending, origin: "기반·최신 후보 확인" });
+    run.structure = { ...run.structure, planned: true };
+    this.library.saveRun(run);
+    return true;
   }
   /** Seeds saved before queries existed, or while the model was unavailable, get them on their first related search. */
   private async fillSeedQueries(run: Run, signal: AbortSignal) {
@@ -647,6 +675,7 @@ export class Discovery {
     const structure = STRUCTURAL.includes(run.mode) && basis.length
       ? analyze(basis, entries.map((e) => e.work))
       : null;
+    const counts: Partial<Record<StructureRole, number>> = {};
     const citing = new Map<string, Work[]>();
     for (const entry of entries)
       for (const ref of entry.work.references || []) {
@@ -693,8 +722,15 @@ export class Discovery {
           : content.score;
         evidence.reasons = [];
         const area = structure?.checks.get(work.id);
-        if (area) evidence.structure = { coupling: area.coupling, checked: area.checked };
+        const foundation = structure?.foundations.get(work.id);
+        const role: StructureRole | undefined = foundation ? "foundation" : undefined;
+        if (area) evidence.structure = { coupling: area.coupling, checked: area.checked, ...(role ? { role } : {}) };
         else delete evidence.structure;
+        // The part a paper plays around the seeds explains it best, so it leads the reasons.
+        if (foundation)
+          evidence.reasons.push(foundation.path === "cocited"
+            ? `기반 문헌 · 출발 문헌 쪽 참고문헌 목록 ${foundation.cited}/${foundation.lists}개가 인용${structure!.recent >= 10 ? ` · 최근 연구 ${Math.round(foundation.usage.share * 100)}%가 인용` : ""}`
+            : `기반 문헌 · 최근 ${structure!.recent}편 중 ${Math.round(foundation.usage.share * 100)}%가 인용하는 분야의 공통 기반`);
         if (evidence.shelf) evidence.reasons.push(`내 서고 · ${evidence.shelf.folder || "수신함"}`);
         if (evidence.linked) evidence.reasons.push(evidence.linked.seedIds.length > 1
           ? `PubMed 의미 이웃 · 출발 문헌 ${evidence.linked.seedIds.length}편 공통`
@@ -737,9 +773,12 @@ export class Discovery {
           (evidence.score || 0) +
           Math.min(0.15, evidence.seedIds.length * 0.025) +
           Math.min(0.03, Math.log1p(work.citations || 0) / 400) +
-          (area?.checked ? (area.coupling ? Math.min(0.06, area.coupling * 0.015) : -0.1) : 0);
+          (area?.checked ? (area.coupling ? Math.min(0.06, area.coupling * 0.015) : -0.1) : 0) +
+          (role ? ROLE_BONUS[role] : 0);
         this.library.updateEvidence(run.id, work.id, evidence, score);
+        if (role) counts[role] = (counts[role] || 0) + 1;
       }
     });
+    if (structure) run.structure = { ...run.structure, counts };
   }
 }

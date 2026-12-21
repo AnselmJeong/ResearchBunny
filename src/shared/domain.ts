@@ -1,5 +1,5 @@
 import type { Work, WorkView, Filters, Evidence } from "./types";
-import { now } from "./types";
+import { now, STRUCTURE_ROLES } from "./types";
 import { CHARACTER_TYPES, CONTRIBUTIONS, RECOMMENDATION_NAMES, type CharacterType, type Contribution } from "./screening";
 export function normalizeDoi(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -305,6 +305,7 @@ export function filterConditions(filters: Filters): string[] {
   if (filters.screen?.length)
     conditions.push(`AI ${filters.screen.map((r) => (r === "none" ? "미심사" : RECOMMENDATION_NAMES[r])).join("·")}`);
   if (filters.role?.length) conditions.push(filters.role.includes("fits") ? "목적 역할 있음" : "목적 역할 없음");
+  if (filters.structure?.length) conditions.push(filters.structure.map((r) => STRUCTURE_ROLES[r]).join("·"));
   if (filters.character?.length)
     conditions.push(`성격 ${filters.character.map((c) => (c in CHARACTER_TYPES ? CHARACTER_TYPES[c as CharacterType] : CONTRIBUTIONS[c as Contribution].label)).join("·")}`);
   return conditions;
@@ -348,6 +349,10 @@ export function conditionReasons(
     const fits = w.screen?.role.fits;
     const role = fits === true ? "fits" : fits === false ? "none" : null;
     if (!role || !filters.role.includes(role)) reasons.push(role ? "목적 역할 불일치" : "목적 역할 미판정");
+  }
+  if (filters.structure?.length) {
+    const role = evidence?.structure?.role;
+    if (!role || !filters.structure.includes(role)) reasons.push(role ? "탐색 역할 불일치" : "탐색 역할 없음");
   }
   if (filters.character?.length && !filters.character.some((c) => (c in CHARACTER_TYPES ? w.character?.type === c : w.character?.contributions.includes(c as Contribution))))
     reasons.push("논문 성격 불일치");

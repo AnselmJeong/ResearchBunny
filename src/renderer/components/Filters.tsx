@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { filtersSchema } from "../../shared/contracts";
 import type { Filters as FilterValues } from "../../shared/types";
-import { DEFAULT_FILTERS } from "../../shared/types";
+import { DEFAULT_FILTERS, STRUCTURE_ROLES, type StructureRole } from "../../shared/types";
 import { filterConditions } from "../../shared/domain";
 import { CHARACTER_TYPES, CONTRIBUTIONS, RECOMMENDATION_NAMES, type CharacterType, type Contribution, type Recommendation } from "../../shared/screening";
 // Keep incomplete numeric edits out of list requests and saved navigation.
@@ -102,6 +102,17 @@ export function Filters({
           <option value="">목적 역할: 전체</option>
           <option value="fits">지금 목적에서 역할 있음</option>
           <option value="none">지금 목적에서 역할 없음</option>
+        </select>
+        <select
+          aria-label="탐색 역할"
+          data-help="관련 논문·참고문헌·후속 인용 탐색에서 출발 문헌 주변의 인용 구조로 고른 문헌만 봅니다. 기반 문헌은 출발 문헌과 그 참고문헌들이 함께 인용하는 논문입니다."
+          value={value.structure?.[0] || ""}
+          onChange={(e) => set("structure", e.target.value ? [e.target.value] : undefined)}
+        >
+          <option value="">탐색 역할: 전체</option>
+          {(Object.keys(STRUCTURE_ROLES) as StructureRole[]).map((r) => (
+            <option key={r} value={r}>{STRUCTURE_ROLES[r]}</option>
+          ))}
         </select>
       </div>
       <div className="filter-row">

@@ -91,6 +91,8 @@ export const filtersSchema = z.object({
   character: z.array(z.enum(["R", "M", "O", "concept", "origin", "debate", "method", "primary", "rebuttal"])).max(9).optional(),
   /** 목적 역할: papers that can play a role for the project's purpose, or that cannot. */
   role: z.array(z.enum(["fits", "none"])).max(2).optional(),
+  /** 탐색 역할: a discovery run's foundations, influential follow-ups or latest papers. */
+  structure: z.array(z.enum(["foundation", "followup", "latest"])).max(3).optional(),
 });
 const metadata = z
   .object({
