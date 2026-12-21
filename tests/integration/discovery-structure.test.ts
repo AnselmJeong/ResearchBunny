@@ -1,6 +1,6 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
-import { analyze, areaTargets, backwardCounts, backwardLists } from "../../src/service/discovery/structure";
+import { analyze, areaTargets, backwardCounts, backwardLists, isHub, specificity } from "../../src/service/discovery/structure";
 import { blankWork, conditionReasons } from "../../src/shared/domain";
 import { DEFAULT_FILTERS, type Evidence, type Work, type WorkView } from "../../src/shared/types";
 
@@ -55,4 +55,18 @@ test("narrowing to the seeds' interest drops off-field papers unless their text 
   assert(!conditionReasons(view, on, evidence(0.3, 0)).includes("출발 문헌 분야 밖"));
   assert(!conditionReasons(view, { ...on, strictness: "broad" }, evidence(0.1, 0)).includes("출발 문헌 분야 밖"));
   assert(!conditionReasons(view, DEFAULT_FILTERS, evidence(0.1, 0)).includes("출발 문헌 분야 밖"));
+});
+
+test("a co-citation counts for less when the paper is cited everywhere", () => {
+  assert(specificity(50000) < 9 && specificity(200) > 13.5);
+  // Twelve references, every one citing the hub H and the narrow N; the hub ranks below.
+  const seed = work("S", Array.from({ length: 12 }, (_, i) => `R${i}`));
+  const refs = Array.from({ length: 12 }, (_, i) => work(`R${i}`, ["H", "N"]));
+  const hub = work("H", [], { citations: 60000 });
+  const narrow = work("N", [], { citations: 150 });
+  assert.deepEqual(analyze([seed], [...refs, hub, narrow]).area, ["N", "H"]);
+  assert.equal(isHub(hub, [seed]), true);
+  assert.equal(isHub(narrow, [seed]), false);
+  // A seed cited 8,000 times makes 60,000 a peer, not a hub.
+  assert.equal(isHub(hub, [work("S2", [], { citations: 8000 })]), false);
 });

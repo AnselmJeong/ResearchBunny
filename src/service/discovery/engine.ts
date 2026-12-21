@@ -27,7 +27,7 @@ import type { AIProvider } from "../providers/openai";
 import type { ShelfHit } from "../../shared/shelf";
 import { fetchPubMedRecords, PUBMED_PAGE, searchPubMedPage, type PubMedRecord } from "../search/pubmed-search";
 import type { FetchLike } from "../search/web-search";
-import { analyze } from "./structure";
+import { analyze, isHub } from "./structure";
 /** Local shelf lookups. They never call an API, so they sit outside the 40-call budget. */
 export interface ShelfSource {
   enabled(): boolean;
@@ -401,7 +401,8 @@ export class Discovery {
                   seedId: representative.id,
                   origin: "AI 후보의 기반 문헌",
                 });
-              if (representative.openalex)
+              // A hub's newest citers are a whole literature, not this question's neighbours.
+              if (representative.openalex && !isHub(representative, []))
                 run.tasks.push({
                   kind: "cites",
                   query: representative.openalex,

@@ -6,6 +6,26 @@ import type { Work } from "../../shared/types";
  * in common is the field's base, and a paper that cites none of it is from another field.
  */
 
+/** Works OpenAlex indexes, near enough: the denominator of a paper's specificity. */
+export const CORPUS = 250_000_000;
+/** A paper of unknown citations counts as one cited a thousand times. */
+const UNKNOWN_CITATIONS = 1000;
+
+/**
+ * How little a citation of this paper says by itself: ln(corpus / citations). Being co-cited counts
+ * for more when a paper is not cited everywhere: DSM-5 or SPM (tens of thousands) score about 8-9,
+ * a paper with 200 citations about 14.
+ */
+export const specificity = (citations: number | null | undefined) =>
+  Math.log(CORPUS / Math.max(1, citations ?? UNKNOWN_CITATIONS));
+
+/**
+ * A paper cited everywhere, whose citers are a whole literature rather than the seeds' field:
+ * at least 5,000 citations and ten times the most cited seed's.
+ */
+export const isHub = (work: Work, seeds: Work[]) =>
+  (work.citations ?? 0) >= Math.max(5000, 10 * Math.max(0, ...seeds.map((s) => s.citations ?? 0)));
+
 /** Reference lists a co-citation count rests on: the seeds' and those of their references in the pool. */
 export function backwardLists(seeds: Work[], pool: Work[]): Work[] {
   const refs = new Set(seeds.flatMap((s) => s.references || []));
@@ -73,7 +93,8 @@ export interface Structure {
 export function analyze(seeds: Work[], pool: Work[]): Structure {
   const lists = backwardLists(seeds, pool);
   const counts = backwardCounts(lists, seeds);
-  const area = areaTargets(seeds, lists, counts);
+  const citations = new Map(pool.flatMap((w) => (w.openalex ? [[w.openalex, w.citations] as const] : [])));
+  const area = areaTargets(seeds, lists, counts, (id) => specificity(citations.get(id)));
   const set = new Set(area);
   return {
     lists: lists.length,
