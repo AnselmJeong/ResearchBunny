@@ -238,6 +238,10 @@ export interface Task {
   origin: string;
   cursor?: string;
   sort?: string;
+  /** cites: only papers published on or after this date (YYYY-MM-DD). */
+  since?: string;
+  /** A widening task: its papers are admitted only when recent, cited enough and on topic. */
+  widen?: boolean;
   done?: boolean;
   pages?: number;
   total?: number;
@@ -271,6 +275,12 @@ export interface Run {
     /** Whether unfetched foundations and latest papers were queued for a look. */
     planned?: boolean;
     counts?: Partial<Record<StructureRole, number>>;
+    /** The co-citations the same-area check reads, kept for admitting widened rows. */
+    area?: string[];
+    /** Whether the run has decided to widen past the seeds' own citers. */
+    widenChecked?: boolean;
+    /** Why the run widened past the seeds' own citers, when it did. */
+    widened?: string;
   };
   id: string;
   projectId: string;

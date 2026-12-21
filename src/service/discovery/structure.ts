@@ -222,35 +222,80 @@ export function influential(work: Work, at = Date.now()): boolean {
   return (months <= SEED_GATE.recent[0] && cites >= SEED_GATE.recent[1]) || (months <= SEED_GATE.mid[0] && cites >= SEED_GATE.mid[1]);
 }
 
+/**
+ * Bars for a widened row, a paper citing one of the seeds' references rather than a seed: 20
+ * citations within 12 months, 40 within 24; older ones are left out, since widening is for the
+ * recent work a new seed has not had time to gather.
+ */
+export const EXPAND_GATE = { recent: [12, 20], mid: [24, 40] } as const;
+export function expandInfluential(work: Work, at = Date.now()): boolean {
+  const months = monthsSince(work, at);
+  const cites = work.citations ?? 0;
+  if (months === null) return false;
+  return (months <= EXPAND_GATE.recent[0] && cites >= EXPAND_GATE.recent[1]) || (months <= EXPAND_GATE.mid[0] && cites >= EXPAND_GATE.mid[1]);
+}
+
+/** Widening runs when fewer than 8 papers citing the seeds pass, or fewer than 30 recent ones cite them. */
+export const MIN_FOLLOWUPS = 8;
+export const MIN_RECENT_CITERS = 30;
+/** How many of the seeds' references widening reads the recent citers of. */
+export const WIDEN_SOURCES = 3;
+
+/** Papers of the last 30 months that cite a seed. */
+export function recentCiters(seeds: Work[], pool: Work[], at = Date.now()): number {
+  const own = new Set(seeds.map((s) => s.openalex).filter(Boolean));
+  return pool.filter((w) => {
+    const m = monthsSince(w, at);
+    return m !== null && m <= RECENT_MONTHS && !!w.references?.some((r) => own.has(r));
+  }).length;
+}
+
+/**
+ * The seeds' references whose recent citers widening reads: their closest by text and topic,
+ * hubs left out, since a hub's citers are a whole literature.
+ */
+export function widenSources(seeds: Work[], refs: { work: Work; score: number | null }[]): Work[] {
+  const own = new Set(seeds.flatMap((s) => s.references || []));
+  return refs
+    .filter(({ work }) => work.openalex && own.has(work.openalex) && !isHub(work, seeds))
+    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || (b.work.citations ?? 0) - (a.work.citations ?? 0))
+    .slice(0, WIDEN_SOURCES)
+    .map(({ work }) => work);
+}
+
 export const FOLLOWUP_CAP = 15;
 
 export interface Followup {
   id: string;
   rate: number;
   score: number;
+  /** "seed": cites a seed. "expand": a widened row, building on a seed's reference. */
+  route: "seed" | "expand";
 }
 
 /**
  * Influential follow-ups: papers citing a seed, from its field, with enough citations for their
- * age; best influence first, at most one review.
+ * age; then widened rows, which fill what is left. Best influence first, at most one review.
  */
-export function followups(seeds: Work[], pool: Work[], checks: Map<string, AreaCheck>, at = Date.now()): Followup[] {
+export function followups(seeds: Work[], pool: Work[], checks: Map<string, AreaCheck>, widened: Set<string> = new Set(), at = Date.now()): Followup[] {
   const own = new Set(seeds.map((s) => s.openalex).filter(Boolean));
   const seedIds = new Set(seeds.map((s) => s.id));
   const ranked = pool
-    .filter((w) => {
-      if (seedIds.has(w.id) || !w.references?.some((r) => own.has(r))) return false;
+    .flatMap((w): { w: Work; route: Followup["route"] }[] => {
+      if (seedIds.has(w.id)) return [];
       const area = checks.get(w.id);
-      return (!area?.checked || area.coupling > 0) && influential(w, at);
+      if (area?.checked && !area.coupling) return [];
+      if (w.references?.some((r) => own.has(r))) return influential(w, at) ? [{ w, route: "seed" }] : [];
+      return widened.has(w.id) && expandInfluential(w, at) ? [{ w, route: "expand" }] : [];
     })
-    .map((w) => ({ w, score: influence(w, at) }))
-    .sort((a, b) => b.score - a.score || a.w.id.localeCompare(b.w.id));
+    .map((x) => ({ ...x, score: influence(x.w, at) }))
+    .sort((a, b) => (a.route === b.route ? 0 : a.route === "seed" ? -1 : 1) || b.score - a.score || a.w.id.localeCompare(b.w.id));
   const kept: Followup[] = [];
   let reviews = 0;
-  for (const { w, score } of ranked) {
+  for (const { w, score, route } of ranked) {
     if (kept.length >= FOLLOWUP_CAP) break;
     if (w.type === "review" && reviews++) continue;
-    kept.push({ id: w.id, rate: citationRate(w, at) ?? 0, score });
+    kept.push({ id: w.id, rate: citationRate(w, at) ?? 0, score, route });
   }
   return kept;
 }
@@ -306,12 +351,13 @@ export interface Structure {
   foundations: Map<string, Foundation>;
   latest: Map<string, Latest>;
   followups: Map<string, Followup>;
-  /** How many papers citing a seed pass the influence gate and the same-area check. */
+  /** How many papers citing a seed pass the influence gate and the same-area check (up to the cap). */
   passing: number;
   pending: string[];
 }
 
-export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure {
+/** `widened`: ids of papers a widening task found, which may be follow-ups by the widening bars. */
+export function analyze(seeds: Work[], pool: Work[], at = Date.now(), widened: Set<string> = new Set()): Structure {
   const lists = backwardLists(seeds, pool);
   const counts = backwardCounts(lists, seeds);
   const citations = new Map(pool.flatMap((w) => (w.openalex ? [[w.openalex, w.citations] as const] : [])));
@@ -320,7 +366,7 @@ export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure
   const checks = new Map(pool.map((w) => [w.id, areaCheck(w, seeds, set)]));
   const recent = new AreaIndex(recentArea(seeds, pool, checks, at), at);
   const found = foundations(seeds, pool, lists.length, counts, recent, at);
-  const follow = followups(seeds, pool, checks, at);
+  const follow = followups(seeds, pool, checks, widened, at);
   // A follow-up the area already builds on stays a follow-up, rather than appearing twice.
   const newest = latest(seeds, pool, recent, new Set([...found, ...follow].map((f) => f.id)), at);
   // Foundations and latest papers are what the field cites, not papers that must cite the field.
@@ -333,7 +379,7 @@ export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure
     foundations: new Map(found.map((f) => [f.id, f])),
     latest: new Map(newest.map((l) => [l.id, l])),
     followups: new Map(follow.map((f) => [f.id, f])),
-    passing: follow.length,
+    passing: follow.filter((f) => f.route === "seed").length,
     pending: pending(seeds, pool, lists.length, counts, recent),
   };
 }

@@ -211,3 +211,45 @@ test("follow-ups cite a seed, belong to its field and pass the bar; one review a
   assert.deepEqual([...s.followups.keys()].sort(), [strong.id, review1.id].sort());
   assert.equal(s.passing, 2);
 });
+
+test("a related run with few citers widens to its closest reference's recent citers, admitting only on-topic influential work", () =>
+  withEngine({
+    // The seed's references; W11 is close to the seed in text, W12 a hub, W13 unrelated.
+    W11: { title: "Ketamine depression synaptic plasticity", cited_by_count: 400, referenced_works: ["W90", "W91"] },
+    W12: { title: "Ketamine depression synaptic plasticity review", cited_by_count: 90000, referenced_works: ["W90", "W91"] },
+    W13: { title: "Statistical software", cited_by_count: 300, referenced_works: ["W90", "W91"] },
+    // Recent citers of W11: on topic and cited enough; on topic but too few citations; off topic.
+    W700: { title: "Ketamine depression synaptic plasticity in mice", publication_date: ago(10), cited_by_count: 30, referenced_works: ["W11", "W90"] },
+    W701: { title: "Ketamine depression synaptic plasticity in rats", publication_date: ago(10), cited_by_count: 5, referenced_works: ["W11", "W90"] },
+    W702: { title: "Crop yields under drought", publication_date: ago(10), cited_by_count: 60, referenced_works: ["W11", "W77"] },
+  }, async (db, d, requests) => {
+    const seed = db.upsert(blankWork({ openalex: "W1", title: "Ketamine depression synaptic plasticity", references: ["W11", "W12", "W13"], related: [] })).work;
+    const run = d.start({ projectId: db.projects()[0].id, mode: "related", query: "", ids: [seed.id], filters: DEFAULT_FILTERS });
+    const done = await finished(d, db, run.id);
+    assert.equal(done.status, "completed", done.message);
+    const widen = requests.filter((r) => r.includes("from_publication_date"));
+    // The hub is skipped; the other two references are read, the closest first.
+    assert.equal(widen.length, 2, requests.join("\n"));
+    assert.match(widen[0], /^cites:W11,from_publication_date:\d{4}-\d{2}-\d{2}$/);
+    const ids = db.candidates(run.id).map((e) => e.work.openalex);
+    assert(ids.includes("W700"));
+    assert(!ids.includes("W701") && !ids.includes("W702"));
+    const row = db.candidates(run.id).find((e) => e.work.openalex === "W700")!;
+    assert.equal(row.evidence.structure?.role, "followup");
+    assert.match(row.evidence.reasons[0], /출발 문헌의 참고문헌을 잇는 최근 연구/);
+    assert.match(done.message, /후속 인용 중 기준을 넘은 논문 0편, 최근 2년 반의 인용 0편이라 참고문헌 2편의 최근 인용으로 넓힘/);
+  }));
+
+test("a seed with enough influential recent citers is not widened", () =>
+  withEngine(Object.fromEntries([
+    ["W11", { title: "Reference", referenced_works: [] }],
+    ...Array.from({ length: 30 }, (_, i) => [`W${700 + i}`, { title: `Citer ${i}`, publication_date: ago(6), cited_by_count: 40, referenced_works: ["W1", "W11"] }]),
+  ]), async (db, d, requests) => {
+    const seed = db.upsert(blankWork({ openalex: "W1", title: "Seed", references: ["W11"], related: [] })).work;
+    const run = d.start({ projectId: db.projects()[0].id, mode: "related", query: "", ids: [seed.id], filters: DEFAULT_FILTERS });
+    const done = await finished(d, db, run.id);
+    assert.equal(done.status, "completed", done.message);
+    assert(!requests.some((r) => r.includes("from_publication_date")), requests.join("\n"));
+    assert.equal(done.structure?.widened, undefined);
+    assert.match(done.message, /영향력 있는 후속 연구 15/);
+  }));
