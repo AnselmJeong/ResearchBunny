@@ -723,7 +723,8 @@ export class Discovery {
         evidence.reasons = [];
         const area = structure?.checks.get(work.id);
         const foundation = structure?.foundations.get(work.id);
-        const role: StructureRole | undefined = foundation ? "foundation" : undefined;
+        const newest = structure?.latest.get(work.id);
+        const role: StructureRole | undefined = foundation ? "foundation" : newest ? "latest" : undefined;
         if (area) evidence.structure = { coupling: area.coupling, checked: area.checked, ...(role ? { role } : {}) };
         else delete evidence.structure;
         // The part a paper plays around the seeds explains it best, so it leads the reasons.
@@ -731,6 +732,8 @@ export class Discovery {
           evidence.reasons.push(foundation.path === "cocited"
             ? `기반 문헌 · 출발 문헌 쪽 참고문헌 목록 ${foundation.cited}/${foundation.lists}개가 인용${structure!.recent >= 10 ? ` · 최근 연구 ${Math.round(foundation.usage.share * 100)}%가 인용` : ""}`
             : `기반 문헌 · 최근 ${structure!.recent}편 중 ${Math.round(foundation.usage.share * 100)}%가 인용하는 분야의 공통 기반`);
+        if (newest)
+          evidence.reasons.push(`최신 주목 · 이후 나온 최근 연구 ${newest.usage.support}/${newest.usage.eligible}편(${Math.round((newest.usage.support / newest.usage.eligible) * 100)}%)이 인용`);
         if (evidence.shelf) evidence.reasons.push(`내 서고 · ${evidence.shelf.folder || "수신함"}`);
         if (evidence.linked) evidence.reasons.push(evidence.linked.seedIds.length > 1
           ? `PubMed 의미 이웃 · 출발 문헌 ${evidence.linked.seedIds.length}편 공통`

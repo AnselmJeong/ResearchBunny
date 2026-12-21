@@ -155,3 +155,33 @@ test("a references run fetches the foundations its references share and marks th
     // Ranked first: the map's papers lead the list.
     assert.equal(db.candidates(run.id)[0].work.openalex, "W100");
   }));
+
+test("latest papers are the recent ones the later area papers cite, from the citing side", () => {
+  const seed = work("S", ["R1"]);
+  const fresh = work("L", [], { ...dated(20), citations: 80 });
+  const tooFew = work("T", [], { ...dated(20) });
+  const area = Array.from({ length: 12 }, (_, i) => work(`N${i}`, ["S", ...(i < 4 ? ["L"] : []), ...(i < 1 ? ["T"] : [])], dated(1 + i)));
+  const s = analyze([seed], [fresh, tooFew, ...area], AT);
+  assert.deepEqual([...s.latest.keys()], [fresh.id]);
+  assert.deepEqual(s.latest.get(fresh.id)!.usage, { support: 4, eligible: 12, share: 4 / 12 });
+  // A latest paper need not cite the field's base: it is what the field now cites.
+  assert.equal(s.checks.get(fresh.id)!.checked, false);
+});
+
+const ago = (months: number) => new Date(Date.now() - months * 30.44 * 86400000).toISOString().slice(0, 10);
+
+test("a citedBy run fetches what the seed's recent citers cite in common and marks the latest", () =>
+  withEngine({
+    W500: { title: "New trial", publication_date: ago(20), cited_by_count: 90 },
+    ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`W${600 + i}`, { publication_date: ago(1 + i), referenced_works: ["W1", ...(i < 6 ? ["W500"] : [])] }])),
+  }, async (db, d, requests) => {
+    const seed = db.upsert(blankWork({ openalex: "W1", title: "Seed", references: [], related: [] })).work;
+    const run = d.start({ projectId: db.projects()[0].id, mode: "citedBy", query: "", ids: [seed.id], filters: DEFAULT_FILTERS });
+    const done = await finished(d, db, run.id);
+    assert.equal(done.status, "completed", done.message);
+    assert(requests.includes("openalex:W500"), requests.join("\n"));
+    const fresh = db.candidates(run.id).find((e) => e.work.openalex === "W500")!;
+    assert.equal(fresh.evidence.structure?.role, "latest");
+    assert.match(fresh.evidence.reasons[0], /^최신 주목 · 이후 나온 최근 연구 6\/12편\(50%\)이 인용/);
+    assert.match(done.message, /최신 주목 1/);
+  }));

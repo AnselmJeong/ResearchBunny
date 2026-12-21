@@ -68,7 +68,7 @@ export function areaTargets(seeds: Work[], lists: Work[], counts: Map<string, nu
 export interface AreaCheck {
   /** How many of the area's co-citations the paper cites. */
   coupling: number;
-  /** False when the check does not apply: a seed, a seed's own reference, one of the area's papers, a foundation, or no reference list. */
+  /** False when the check does not apply: a seed, a seed's own reference, one of the area's papers, a foundation or latest paper, or no reference list. */
   checked: boolean;
 }
 
@@ -193,6 +193,31 @@ export function foundations(seeds: Work[], pool: Work[], lists: number, counts: 
   return found.sort((a, b) => b.strength - a.strength || a.id.localeCompare(b.id)).slice(0, FOUNDATION_CAP);
 }
 
+export const LATEST_CAP = 8;
+
+export interface Latest {
+  id: string;
+  usage: Usage;
+}
+
+/**
+ * The latest papers the area builds on: from the last 30 months, cited by at least 15% (and 4) of
+ * the area papers published after them, of at least 10 that could have. Found from the citing
+ * side, this reaches new trials, reviews and methods no citation path from the seeds leads to.
+ */
+export function latest(seeds: Work[], pool: Work[], area: AreaIndex, exclude: Set<string>, at = Date.now()): Latest[] {
+  const seedIds = new Set(seeds.map((s) => s.id));
+  const found: Latest[] = [];
+  for (const w of pool) {
+    if (seedIds.has(w.id) || exclude.has(w.id)) continue;
+    const months = monthsSince(w, at);
+    if (months === null || months > RECENT_MONTHS) continue;
+    const use = area.usage(w);
+    if (use.support >= 4 && use.eligible >= 10 && use.share >= 0.15) found.push({ id: w.id, usage: use });
+  }
+  return found.sort((a, b) => b.usage.share - a.usage.share || a.id.localeCompare(b.id)).slice(0, LATEST_CAP);
+}
+
 /** At most this many unfetched papers are fetched to be judged, in one OpenAlex call. */
 export const PENDING_CAP = 100;
 const PENDING_EACH = 40;
@@ -201,8 +226,8 @@ const PENDING_EACH = 40;
  * Papers the counts point at that the run has not fetched, so their citations and dates are
  * unknown: the most co-cited, then the most cited by the recent area.
  */
-export function pending(pool: Work[], lists: number, counts: Map<string, number>, area: AreaIndex): string[] {
-  const have = new Set(pool.map((w) => w.openalex).filter(Boolean));
+export function pending(seeds: Work[], pool: Work[], lists: number, counts: Map<string, number>, area: AreaIndex): string[] {
+  const have = new Set([...seeds, ...pool].map((w) => w.openalex).filter(Boolean));
   const min = foundationThreshold(lists);
   const backward = lists >= 3
     ? [...counts].filter(([id, k]) => k >= min && !have.has(id)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, PENDING_EACH).map(([id]) => id)
@@ -217,6 +242,7 @@ export interface Structure {
   checks: Map<string, AreaCheck>;
   recent: number;
   foundations: Map<string, Foundation>;
+  latest: Map<string, Latest>;
   pending: string[];
 }
 
@@ -229,14 +255,16 @@ export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure
   const checks = new Map(pool.map((w) => [w.id, areaCheck(w, seeds, set)]));
   const recent = new AreaIndex(recentArea(seeds, pool, checks, at), at);
   const found = foundations(seeds, pool, lists.length, counts, recent, at);
-  // A foundation is what the field cites, not a paper that must cite the field.
-  for (const f of found) checks.set(f.id, { ...checks.get(f.id)!, checked: false });
+  const newest = latest(seeds, pool, recent, new Set(found.map((f) => f.id)), at);
+  // Foundations and latest papers are what the field cites, not papers that must cite the field.
+  for (const { id } of [...found, ...newest]) checks.set(id, { ...checks.get(id)!, checked: false });
   return {
     lists: lists.length,
     area,
     checks,
     recent: recent.size,
     foundations: new Map(found.map((f) => [f.id, f])),
-    pending: pending(pool, lists.length, counts, recent),
+    latest: new Map(newest.map((l) => [l.id, l])),
+    pending: pending(seeds, pool, lists.length, counts, recent),
   };
 }
