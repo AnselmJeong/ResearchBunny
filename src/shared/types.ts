@@ -71,8 +71,25 @@ export interface Evidence {
   ai?: { role: string; reason: string; quote: string; limitation: string };
   linked?: { score: number; seedIds: string[]; isReview?: boolean };
   shelf?: { score: number | null; folder: string; fileId: string };
+  /** Citation structure around the seeds (discovery/structure.ts). */
+  structure?: StructureEvidence;
   scope: string;
 }
+export interface StructureEvidence {
+  /** How many of the seeds' strongest co-citations the paper cites. */
+  coupling: number;
+  /** Whether the same-area check applied: not to seeds, their own references, or papers with no reference list. */
+  checked: boolean;
+  /** The paper's part in the map around the seeds, when it has one. */
+  role?: StructureRole;
+}
+/** 기반 문헌, 영향력 있는 후속 연구, 최신 주목. */
+export type StructureRole = "foundation" | "followup" | "latest";
+export const STRUCTURE_ROLES: Record<StructureRole, string> = {
+  foundation: "기반 문헌",
+  followup: "영향력 있는 후속 연구",
+  latest: "최신 주목",
+};
 export interface ShelfMembership {
   fileId: string;
   folderId: string;
@@ -190,6 +207,8 @@ export interface Filters {
   character?: (import("./screening").CharacterType | import("./screening").Contribution)[];
   /** 목적 역할: papers that can play a role for the project's purpose, or that cannot. */
   role?: ("fits" | "none")[];
+  /** 탐색 역할: a discovery run's foundations, influential follow-ups or latest papers. */
+  structure?: StructureRole[];
 }
 export const DEFAULT_FILTERS: Filters = {
   strictness: "balanced",
@@ -219,6 +238,10 @@ export interface Task {
   origin: string;
   cursor?: string;
   sort?: string;
+  /** cites: only papers published on or after this date (YYYY-MM-DD). */
+  since?: string;
+  /** A widening task: its papers are admitted only when recent, cited enough and on topic. */
+  widen?: boolean;
   done?: boolean;
   pages?: number;
   total?: number;
@@ -247,6 +270,18 @@ export interface Run {
   /** Set on a search run that asked PubMed; others asked OpenAlex. */
   source?: "pubmed";
   linkedFailures?: Record<string, string>;
+  /** The citation-structure step after collecting (discovery/structure.ts). */
+  structure?: {
+    /** Whether unfetched foundations and latest papers were queued for a look. */
+    planned?: boolean;
+    counts?: Partial<Record<StructureRole, number>>;
+    /** The co-citations the same-area check reads, kept for admitting widened rows. */
+    area?: string[];
+    /** Whether the run has decided to widen past the seeds' own citers. */
+    widenChecked?: boolean;
+    /** Why the run widened past the seeds' own citers, when it did. */
+    widened?: string;
+  };
   id: string;
   projectId: string;
   mode: DiscoveryMode;

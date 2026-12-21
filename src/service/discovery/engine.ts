@@ -11,6 +11,8 @@ import {
   type AppEvent,
   type Work,
   type LinkedSize,
+  type StructureRole,
+  STRUCTURE_ROLES,
 } from "../../shared/types";
 import {
   arxivDoi,
@@ -27,6 +29,17 @@ import type { AIProvider } from "../providers/openai";
 import type { ShelfHit } from "../../shared/shelf";
 import { fetchPubMedRecords, PUBMED_PAGE, searchPubMedPage, type PubMedRecord } from "../search/pubmed-search";
 import type { FetchLike } from "../search/web-search";
+import {
+  analyze,
+  citationRate,
+  expandInfluential,
+  isHub,
+  MIN_FOLLOWUPS,
+  MIN_RECENT_CITERS,
+  monthsSince,
+  recentCiters,
+  widenSources,
+} from "./structure";
 /** Local shelf lookups. They never call an API, so they sit outside the 40-call budget. */
 export interface ShelfSource {
   enabled(): boolean;
@@ -61,6 +74,31 @@ const LINKED_ORIGIN = "PubMed 의미 이웃";
 /** Each keyword search costs 10 OpenAlex credits and one of the 40 calls the citation tasks also need. */
 const INITIAL_QUERIES = 3;
 const LINKED_SIZES: LinkedSize[] = [20, 50, 100, 200];
+/** Modes that start from seeds, where the citation structure around them can be read. */
+const STRUCTURAL = ["related", "references", "commonReferences", "citedBy", "commonCiting"];
+/** Origins of widening tasks start with this, which is how a widened row is known. */
+const WIDEN_ORIGIN = "넓히기 · ";
+const widenedIds = (entries: { work: Work; evidence: Evidence }[]) =>
+  new Set(entries.filter((e) => e.evidence.origins.some((o) => o.startsWith(WIDEN_ORIGIN))).map((e) => e.work.id));
+const shortTitle = (title: string) => (title.length > 40 ? `${title.slice(0, 38).trimEnd()}…` : title);
+/** A paper with a part in the map ranks a little higher, so the map's papers lead the list. */
+const ROLE_BONUS: Record<StructureRole, number> = { foundation: 0.08, followup: 0.06, latest: 0.06 };
+/**
+ * What citations add to the rank: how fast the paper is cited for its age, not its total, so a
+ * strong six-month-old paper is not outranked by every older one. At most 0.06.
+ */
+const uptake = (work: Work) => {
+  const rate = citationRate(work);
+  if (rate === null) return Math.min(0.03, Math.log1p(work.citations || 0) / 400);
+  const months = monthsSince(work)!;
+  return Math.min(0.06, 0.03 * Math.log10(1 + rate) + (months <= 12 && rate > 0 ? 0.01 : 0));
+};
+/** "기반 문헌 6 · 최신 주목 3": the map's sections in the completion message. */
+const structureSummary = (run: Run) => {
+  const counts = run.structure?.counts || {};
+  const parts = (Object.keys(STRUCTURE_ROLES) as StructureRole[]).filter((r) => counts[r]).map((r) => `${STRUCTURE_ROLES[r]} ${counts[r]}`);
+  return `${parts.length ? ` · ${parts.join(" · ")}` : ""}${run.structure?.widened ? ` · ${run.structure.widened}` : ""}`;
+};
 export const linkedBoost = (score: number, seeds: number) =>
   Math.min(0.20, Math.max(0, score - 0.60) * 1.5) + Math.min(0.05, Math.max(0, seeds - 1) * 0.025);
 export class Discovery {
@@ -212,6 +250,8 @@ export class Discovery {
       for (const task of run.tasks)
         if (task.cursor && ["cites", "search", "pubmed"].includes(task.kind))
           task.done = false;
+      // New papers bring new counts; what they point at is looked at again.
+      if (run.structure) run.structure.planned = false;
     }
     run.maxCalls = run.calls + 40;
     run.maxCandidates = run.count + (run.mode === "ai" ? 500 : 1000);
@@ -301,7 +341,7 @@ export class Discovery {
     if (task.kind === "cites")
       return this.oa.page(
         {
-          filter: `cites:${task.query}`,
+          filter: `cites:${task.query}${task.since ? `,from_publication_date:${task.since}` : ""}`,
           cursor: task.cursor || "*",
           ...(task.sort ? { sort: task.sort } : {}),
         },
@@ -398,7 +438,8 @@ export class Discovery {
                   seedId: representative.id,
                   origin: "AI 후보의 기반 문헌",
                 });
-              if (representative.openalex)
+              // A hub's newest citers are a whole literature, not this question's neighbours.
+              if (representative.openalex && !isHub(representative, []))
                 run.tasks.push({
                   kind: "cites",
                   query: representative.openalex,
@@ -416,6 +457,7 @@ export class Discovery {
             this.library.saveRun(run);
             continue;
           }
+          if (this.planStructure(run)) continue;
           if (run.phase === "hydrate") {
             await this.fillSeedQueries(run, signal);
             run.tasks.push(...this.makeTasks(run));
@@ -469,6 +511,7 @@ export class Discovery {
           continue;
         }
         let page: Awaited<ReturnType<Discovery["fetchTask"]>>;
+        const fresh = !task.pendingPage;
         try {
           page = task.pendingPage || (await this.fetchTask(task, signal, onCall));
         } catch (error) {
@@ -481,6 +524,8 @@ export class Discovery {
           throw error;
         }
         signal.throwIfAborted();
+        // A kept page was admitted when it was fetched.
+        if (task.widen && fresh) page = { ...page, works: this.admitWidened(run, page.works) };
         this.library.transaction(() => {
           let processed = 0;
           for (const input of page.works) {
@@ -555,7 +600,7 @@ export class Discovery {
         (id) => !this.library.get(id).openalex,
       ).length;
       run.status = "completed";
-      run.message = `${run.count}편 확인${run.tasks.some((t) => t.cursor || (this.library.pref<boolean>("linkedDiscoveries") === true && t.kind === "linked" && (t.size || 20) < 200)) ? " · 추가 조회할 결과가 있습니다." : ""}${run.ai?.partial ? " · 후보 상한 내 부분 결과" : ""}${unresolved ? ` · 식별자 없는 출발 문헌 ${unresolved}편은 미조회` : ""}${run.ai?.identityConflicts ? ` · 식별자 충돌 ${run.ai.identityConflicts}건 제외` : ""}${Object.keys(run.linkedFailures || {}).length ? ` · PubMed 의미 이웃 미조회 ${Object.keys(run.linkedFailures!).length}편` : ""}${run.ai?.seedQueryError ? " · 연구 질문을 검색어로 바꾸지 못해 seed 제목으로 검색" : ""}`;
+      run.message = `${run.count}편 확인${run.tasks.some((t) => t.cursor || (this.library.pref<boolean>("linkedDiscoveries") === true && t.kind === "linked" && (t.size || 20) < 200)) ? " · 추가 조회할 결과가 있습니다." : ""}${run.ai?.partial ? " · 후보 상한 내 부분 결과" : ""}${unresolved ? ` · 식별자 없는 출발 문헌 ${unresolved}편은 미조회` : ""}${run.ai?.identityConflicts ? ` · 식별자 충돌 ${run.ai.identityConflicts}건 제외` : ""}${Object.keys(run.linkedFailures || {}).length ? ` · PubMed 의미 이웃 미조회 ${Object.keys(run.linkedFailures!).length}편` : ""}${run.ai?.seedQueryError ? " · 연구 질문을 검색어로 바꾸지 못해 seed 제목으로 검색" : ""}${structureSummary(run)}`;
     } catch (error) {
       const e = error instanceof AppError ? error : null;
       run.status = signal.aborted
@@ -575,6 +620,67 @@ export class Discovery {
       this.active.delete(id);
       this.emit({ type: "changed", runId: id });
     }
+  }
+  /**
+   * Once collecting is done, two steps, each once. First, a related run whose seeds have few
+   * influential or recent citers widens to the recent citers of their closest references. Then
+   * the papers the citation counts point at but the run has not seen are fetched, so the
+   * foundations and latest papers among them can be judged. Each costs one OpenAlex call a task.
+   */
+  private planStructure(run: Run): boolean {
+    if (run.phase !== "collect" || !STRUCTURAL.includes(run.mode) || run.rankingVersion === "shelf-v1")
+      return false;
+    if (run.structure?.planned && (run.mode !== "related" || run.structure.widenChecked)) return false;
+    const basis = run.inputIds.map((id) => this.library.get(id));
+    const entries = this.library.candidates(run.id);
+    const pool = entries.map((e) => e.work);
+    const s = analyze(basis, pool, Date.now(), widenedIds(entries));
+    run.structure = { ...run.structure, area: s.area };
+    if (run.mode === "related" && !run.structure.widenChecked) {
+      run.structure.widenChecked = true;
+      const recent = recentCiters(basis, pool);
+      const sources = s.passing < MIN_FOLLOWUPS || recent < MIN_RECENT_CITERS
+        ? widenSources(basis, entries.map((e) => ({ work: e.work, score: e.evidence.score })))
+        : [];
+      if (sources.length) {
+        const since = new Date(Date.now() - 24 * 30.44 * 86400000).toISOString().slice(0, 10);
+        run.tasks.push(...sources.map((w): Task => ({
+          kind: "cites",
+          query: w.openalex!,
+          since,
+          sort: "cited_by_count:desc",
+          cursor: "*",
+          origin: `${WIDEN_ORIGIN}참고문헌 「${shortTitle(w.title)}」의 최근 인용`,
+          widen: true,
+        })));
+        run.structure.widened = `후속 인용 중 기준을 넘은 논문 ${s.passing}편${recent < MIN_RECENT_CITERS ? `, 최근 2년 반의 인용 ${recent}편` : ""}이라 참고문헌 ${sources.length}편의 최근 인용으로 넓힘`;
+      }
+      this.library.saveRun(run);
+      return true;
+    }
+    if (s.pending.length)
+      run.tasks.push({ kind: "batch", ids: s.pending, origin: "기반·최신 후보 확인" });
+    run.structure.planned = true;
+    this.library.saveRun(run);
+    return true;
+  }
+  /**
+   * A widened row must be recent work on the seeds' field: cited enough for its age (20 within a
+   * year, 40 within two), citing the field's common references when its reference list is known,
+   * and close to the seeds' interest in text, or, with no abstract, citing two of those references.
+   */
+  private admitWidened(run: Run, works: Work[]): Work[] {
+    const profile = this.library.seedById(run.seedProfileId);
+    const anchors = profile?.ids.map((id) => this.library.get(id)) || run.inputIds.map((id) => this.library.get(id));
+    const related = relatedness(works, anchors, profile?.queries?.join(" ") || profile?.question || run.query);
+    const area = new Set(run.structure?.area || []);
+    return works.filter((w) => {
+      if (!expandInfluential(w)) return false;
+      const coupling = (w.references || []).filter((r) => area.has(r)).length;
+      if (w.references?.length && area.size && !coupling) return false;
+      const content = related.get(w.id);
+      return (content?.score ?? 0) >= 0.075 || (!!content?.deferred && coupling >= 2);
+    });
   }
   /** Seeds saved before queries existed, or while the model was unavailable, get them on their first related search. */
   private async fillSeedQueries(run: Run, signal: AbortSignal) {
@@ -640,6 +746,10 @@ export class Discovery {
       anchors,
       profile?.queries?.join(" ") || profile?.question || run.query,
     );
+    const structure = STRUCTURAL.includes(run.mode) && basis.length
+      ? analyze(basis, entries.map((e) => e.work), Date.now(), widenedIds(entries))
+      : null;
+    const counts: Partial<Record<StructureRole, number>> = {};
     const citing = new Map<string, Work[]>();
     for (const entry of entries)
       for (const ref of entry.work.references || []) {
@@ -685,6 +795,24 @@ export class Discovery {
           ? (content.score || 0) + linkedBoost(evidence.linked.score, evidence.linked.seedIds.length)
           : content.score;
         evidence.reasons = [];
+        const area = structure?.checks.get(work.id);
+        const foundation = structure?.foundations.get(work.id);
+        const newest = structure?.latest.get(work.id);
+        const followup = structure?.followups.get(work.id);
+        const role: StructureRole | undefined = foundation ? "foundation" : followup ? "followup" : newest ? "latest" : undefined;
+        if (area) evidence.structure = { coupling: area.coupling, checked: area.checked, ...(role ? { role } : {}) };
+        else delete evidence.structure;
+        // The part a paper plays around the seeds explains it best, so it leads the reasons.
+        if (foundation)
+          evidence.reasons.push(foundation.path === "cocited"
+            ? `기반 문헌 · 출발 문헌 쪽 참고문헌 목록 ${foundation.cited}/${foundation.lists}개가 인용${structure!.recent >= 10 ? ` · 최근 연구 ${Math.round(foundation.usage.share * 100)}%가 인용` : ""}`
+            : `기반 문헌 · 최근 ${structure!.recent}편 중 ${Math.round(foundation.usage.share * 100)}%가 인용하는 분야의 공통 기반`);
+        if (followup)
+          evidence.reasons.push(followup.route === "seed"
+            ? `영향력 있는 후속 연구 · 출판 후 월 ${followup.rate.toFixed(1)}회 인용`
+            : `영향력 있는 후속 연구 · 출발 문헌의 참고문헌을 잇는 최근 연구 · 월 ${followup.rate.toFixed(1)}회 인용`);
+        if (newest)
+          evidence.reasons.push(`최신 주목 · 이후 나온 최근 연구 ${newest.usage.support}/${newest.usage.eligible}편(${Math.round((newest.usage.support / newest.usage.eligible) * 100)}%)이 인용`);
         if (evidence.shelf) evidence.reasons.push(`내 서고 · ${evidence.shelf.folder || "수신함"}`);
         if (evidence.linked) evidence.reasons.push(evidence.linked.seedIds.length > 1
           ? `PubMed 의미 이웃 · 출발 문헌 ${evidence.linked.seedIds.length}편 공통`
@@ -715,6 +843,10 @@ export class Discovery {
           evidence.reasons.push(
             `초기 관심 ${content.seedIds.length}편과 텍스트·주제 겹침`,
           );
+        if (area?.checked)
+          evidence.reasons.push(area.coupling
+            ? `출발 문헌 분야의 기반 문헌 ${area.coupling}편 인용`
+            : "출발 문헌 분야의 기반 문헌을 인용하지 않음 · 다른 분야일 수 있음");
         if (content.deferred)
           evidence.reasons.push("초록 부족 · 관련성 판단 보류");
         if (work.references === null)
@@ -722,9 +854,13 @@ export class Discovery {
         const score =
           (evidence.score || 0) +
           Math.min(0.15, evidence.seedIds.length * 0.025) +
-          Math.min(0.03, Math.log1p(work.citations || 0) / 400);
+          uptake(work) +
+          (area?.checked ? (area.coupling ? Math.min(0.06, area.coupling * 0.015) : -0.1) : 0) +
+          (role ? ROLE_BONUS[role] : 0);
         this.library.updateEvidence(run.id, work.id, evidence, score);
+        if (role) counts[role] = (counts[role] || 0) + 1;
       }
     });
+    if (structure) run.structure = { ...run.structure, counts };
   }
 }
