@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { analyze, areaTargets, backwardCounts, backwardLists, isHub, monthsSince, specificity } from "../../src/service/discovery/structure";
+import { analyze, areaTargets, backwardCounts, backwardLists, influence, influential, isHub, monthsSince, specificity } from "../../src/service/discovery/structure";
 import { Discovery } from "../../src/service/discovery/engine";
 import { Library } from "../../src/service/db/database";
 import { OpenAlex } from "../../src/service/providers/openalex";
@@ -185,3 +185,29 @@ test("a citedBy run fetches what the seed's recent citers cite in common and mar
     assert.match(fresh.evidence.reasons[0], /^최신 주목 · 이후 나온 최근 연구 6\/12편\(50%\)이 인용/);
     assert.match(done.message, /최신 주목 1/);
   }));
+
+test("influence is judged for a paper's age: a strong new paper beats an older one with more citations", () => {
+  const young = work("Y", [], { ...dated(6), citations: 30 });
+  const old = work("O", [], { ...dated(60), citations: 120 });
+  assert(influence(young, AT) > influence(old, AT));
+  // Bars: 10 citations within 12 months, 25 within 24, else 50.
+  assert.equal(influential(work("a", [], { ...dated(8), citations: 10 }), AT), true);
+  assert.equal(influential(work("b", [], { ...dated(18), citations: 20 }), AT), false);
+  assert.equal(influential(work("c", [], { ...dated(18), citations: 25 }), AT), true);
+  assert.equal(influential(work("d", [], { ...dated(40), citations: 49 }), AT), false);
+  assert.equal(influential(work("e", [], { ...dated(40), citations: 50 }), AT), true);
+  // A review is ranked half a point down.
+  assert(influence(work("r", [], { ...dated(6), citations: 30, type: "review" }), AT) < influence(young, AT));
+});
+
+test("follow-ups cite a seed, belong to its field and pass the bar; one review at most", () => {
+  const { seed, refs } = field();
+  const strong = work("A", ["S", "F1"], { ...dated(6), citations: 40 });
+  const offField = work("B", ["S", "Q"], { ...dated(6), citations: 400 });
+  const weak = work("C", ["S", "F1"], { ...dated(30), citations: 20 });
+  const review1 = work("D", ["S", "F1"], { ...dated(6), citations: 300, type: "review" });
+  const review2 = work("E", ["S", "F2"], { ...dated(6), citations: 200, type: "review" });
+  const s = analyze([seed], [...refs, strong, offField, weak, review1, review2], AT);
+  assert.deepEqual([...s.followups.keys()].sort(), [strong.id, review1.id].sort());
+  assert.equal(s.passing, 2);
+});

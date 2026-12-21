@@ -29,7 +29,7 @@ import type { AIProvider } from "../providers/openai";
 import type { ShelfHit } from "../../shared/shelf";
 import { fetchPubMedRecords, PUBMED_PAGE, searchPubMedPage, type PubMedRecord } from "../search/pubmed-search";
 import type { FetchLike } from "../search/web-search";
-import { analyze, isHub } from "./structure";
+import { analyze, citationRate, isHub, monthsSince } from "./structure";
 /** Local shelf lookups. They never call an API, so they sit outside the 40-call budget. */
 export interface ShelfSource {
   enabled(): boolean;
@@ -68,6 +68,16 @@ const LINKED_SIZES: LinkedSize[] = [20, 50, 100, 200];
 const STRUCTURAL = ["related", "references", "commonReferences", "citedBy", "commonCiting"];
 /** A paper with a part in the map ranks a little higher, so the map's papers lead the list. */
 const ROLE_BONUS: Record<StructureRole, number> = { foundation: 0.08, followup: 0.06, latest: 0.06 };
+/**
+ * What citations add to the rank: how fast the paper is cited for its age, not its total, so a
+ * strong six-month-old paper is not outranked by every older one. At most 0.06.
+ */
+const uptake = (work: Work) => {
+  const rate = citationRate(work);
+  if (rate === null) return Math.min(0.03, Math.log1p(work.citations || 0) / 400);
+  const months = monthsSince(work)!;
+  return Math.min(0.06, 0.03 * Math.log10(1 + rate) + (months <= 12 && rate > 0 ? 0.01 : 0));
+};
 /** "기반 문헌 6 · 최신 주목 3": the map's sections in the completion message. */
 const structureSummary = (run: Run) => {
   const counts = run.structure?.counts || {};
@@ -724,7 +734,8 @@ export class Discovery {
         const area = structure?.checks.get(work.id);
         const foundation = structure?.foundations.get(work.id);
         const newest = structure?.latest.get(work.id);
-        const role: StructureRole | undefined = foundation ? "foundation" : newest ? "latest" : undefined;
+        const followup = structure?.followups.get(work.id);
+        const role: StructureRole | undefined = foundation ? "foundation" : followup ? "followup" : newest ? "latest" : undefined;
         if (area) evidence.structure = { coupling: area.coupling, checked: area.checked, ...(role ? { role } : {}) };
         else delete evidence.structure;
         // The part a paper plays around the seeds explains it best, so it leads the reasons.
@@ -732,6 +743,8 @@ export class Discovery {
           evidence.reasons.push(foundation.path === "cocited"
             ? `기반 문헌 · 출발 문헌 쪽 참고문헌 목록 ${foundation.cited}/${foundation.lists}개가 인용${structure!.recent >= 10 ? ` · 최근 연구 ${Math.round(foundation.usage.share * 100)}%가 인용` : ""}`
             : `기반 문헌 · 최근 ${structure!.recent}편 중 ${Math.round(foundation.usage.share * 100)}%가 인용하는 분야의 공통 기반`);
+        if (followup)
+          evidence.reasons.push(`영향력 있는 후속 연구 · 출판 후 월 ${followup.rate.toFixed(1)}회 인용`);
         if (newest)
           evidence.reasons.push(`최신 주목 · 이후 나온 최근 연구 ${newest.usage.support}/${newest.usage.eligible}편(${Math.round((newest.usage.support / newest.usage.eligible) * 100)}%)이 인용`);
         if (evidence.shelf) evidence.reasons.push(`내 서고 · ${evidence.shelf.folder || "수신함"}`);
@@ -775,7 +788,7 @@ export class Discovery {
         const score =
           (evidence.score || 0) +
           Math.min(0.15, evidence.seedIds.length * 0.025) +
-          Math.min(0.03, Math.log1p(work.citations || 0) / 400) +
+          uptake(work) +
           (area?.checked ? (area.coupling ? Math.min(0.06, area.coupling * 0.015) : -0.1) : 0) +
           (role ? ROLE_BONUS[role] : 0);
         this.library.updateEvidence(run.id, work.id, evidence, score);

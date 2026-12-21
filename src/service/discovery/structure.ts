@@ -193,6 +193,68 @@ export function foundations(seeds: Work[], pool: Work[], lists: number, counts: 
   return found.sort((a, b) => b.strength - a.strength || a.id.localeCompare(b.id)).slice(0, FOUNDATION_CAP);
 }
 
+/** Citations a month since publication: how fast a paper is taken up, which favours strong new work. */
+export function citationRate(work: Work, at = Date.now()): number | null {
+  const months = monthsSince(work, at);
+  return months === null ? null : (work.citations ?? 0) / Math.max(1, months);
+}
+
+/**
+ * The ranking among follow-ups: log citation rate, half a point for the last 12 months, half a
+ * point off for a review, so original work leads.
+ */
+export function influence(work: Work, at = Date.now()): number {
+
+  const months = monthsSince(work, at);
+  const rate = citationRate(work, at) ?? 0;
+  return Math.log10(1 + rate) + (months !== null && months <= 12 ? 0.5 : 0) - (work.type === "review" ? 0.5 : 0);
+}
+
+/** Bars by age: [months, citations]. A paper older than the last bracket meets the any-age bar. */
+export const SEED_GATE = { recent: [12, 10], mid: [24, 25], any: 50 } as const;
+
+/** Whether a paper citing a seed has enough citations for its age. */
+export function influential(work: Work, at = Date.now()): boolean {
+  const months = monthsSince(work, at);
+  const cites = work.citations ?? 0;
+  if (cites >= SEED_GATE.any) return true;
+  if (months === null) return false;
+  return (months <= SEED_GATE.recent[0] && cites >= SEED_GATE.recent[1]) || (months <= SEED_GATE.mid[0] && cites >= SEED_GATE.mid[1]);
+}
+
+export const FOLLOWUP_CAP = 15;
+
+export interface Followup {
+  id: string;
+  rate: number;
+  score: number;
+}
+
+/**
+ * Influential follow-ups: papers citing a seed, from its field, with enough citations for their
+ * age; best influence first, at most one review.
+ */
+export function followups(seeds: Work[], pool: Work[], checks: Map<string, AreaCheck>, at = Date.now()): Followup[] {
+  const own = new Set(seeds.map((s) => s.openalex).filter(Boolean));
+  const seedIds = new Set(seeds.map((s) => s.id));
+  const ranked = pool
+    .filter((w) => {
+      if (seedIds.has(w.id) || !w.references?.some((r) => own.has(r))) return false;
+      const area = checks.get(w.id);
+      return (!area?.checked || area.coupling > 0) && influential(w, at);
+    })
+    .map((w) => ({ w, score: influence(w, at) }))
+    .sort((a, b) => b.score - a.score || a.w.id.localeCompare(b.w.id));
+  const kept: Followup[] = [];
+  let reviews = 0;
+  for (const { w, score } of ranked) {
+    if (kept.length >= FOLLOWUP_CAP) break;
+    if (w.type === "review" && reviews++) continue;
+    kept.push({ id: w.id, rate: citationRate(w, at) ?? 0, score });
+  }
+  return kept;
+}
+
 export const LATEST_CAP = 8;
 
 export interface Latest {
@@ -243,6 +305,9 @@ export interface Structure {
   recent: number;
   foundations: Map<string, Foundation>;
   latest: Map<string, Latest>;
+  followups: Map<string, Followup>;
+  /** How many papers citing a seed pass the influence gate and the same-area check. */
+  passing: number;
   pending: string[];
 }
 
@@ -255,7 +320,9 @@ export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure
   const checks = new Map(pool.map((w) => [w.id, areaCheck(w, seeds, set)]));
   const recent = new AreaIndex(recentArea(seeds, pool, checks, at), at);
   const found = foundations(seeds, pool, lists.length, counts, recent, at);
-  const newest = latest(seeds, pool, recent, new Set(found.map((f) => f.id)), at);
+  const follow = followups(seeds, pool, checks, at);
+  // A follow-up the area already builds on stays a follow-up, rather than appearing twice.
+  const newest = latest(seeds, pool, recent, new Set([...found, ...follow].map((f) => f.id)), at);
   // Foundations and latest papers are what the field cites, not papers that must cite the field.
   for (const { id } of [...found, ...newest]) checks.set(id, { ...checks.get(id)!, checked: false });
   return {
@@ -265,6 +332,8 @@ export function analyze(seeds: Work[], pool: Work[], at = Date.now()): Structure
     recent: recent.size,
     foundations: new Map(found.map((f) => [f.id, f])),
     latest: new Map(newest.map((l) => [l.id, l])),
+    followups: new Map(follow.map((f) => [f.id, f])),
+    passing: follow.length,
     pending: pending(seeds, pool, lists.length, counts, recent),
   };
 }
