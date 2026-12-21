@@ -360,6 +360,15 @@ export function conditionReasons(
       { strict: 0.18, balanced: 0.075, broad: 0.015 }[filters.strictness]
   )
     reasons.push("초기 관심과 낮은 관련성");
+  // A paper citing none of the seeds' common references is from another field unless its text says otherwise.
+  if (
+    filters.relevance &&
+    filters.strictness !== "broad" &&
+    evidence?.structure?.checked &&
+    !evidence.structure.coupling &&
+    (evidence.score ?? 0) < 0.18
+  )
+    reasons.push("출발 문헌 분야 밖");
   if (
     evidence?.relation.startsWith("common") &&
     evidence.seedIds.length < filters.minShared

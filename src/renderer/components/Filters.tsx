@@ -106,7 +106,7 @@ export function Filters({
       </div>
       <div className="filter-row">
         <label className="check"
-          data-help="초기 관심(seed·연구 질문)과 텍스트·주제가 가까운 문헌만 봅니다. 초록이 부족한 논문은 판단 보류로 남습니다.">
+          data-help="초기 관심(seed·연구 질문)과 텍스트·주제가 가까운 문헌만 봅니다. 초록이 부족한 논문은 판단 보류로 남습니다. 엄격·균형에서는 출발 문헌 분야의 기반 문헌을 하나도 인용하지 않고 텍스트도 멀면 다른 분야로 보고 뺍니다.">
           <input
             type="checkbox"
             checked={value.relevance}

@@ -71,7 +71,15 @@ export interface Evidence {
   ai?: { role: string; reason: string; quote: string; limitation: string };
   linked?: { score: number; seedIds: string[]; isReview?: boolean };
   shelf?: { score: number | null; folder: string; fileId: string };
+  /** Citation structure around the seeds (discovery/structure.ts). */
+  structure?: StructureEvidence;
   scope: string;
+}
+export interface StructureEvidence {
+  /** How many of the seeds' strongest co-citations the paper cites. */
+  coupling: number;
+  /** Whether the same-area check applied: not to seeds, their own references, or papers with no reference list. */
+  checked: boolean;
 }
 export interface ShelfMembership {
   fileId: string;

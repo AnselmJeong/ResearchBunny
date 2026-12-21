@@ -27,6 +27,7 @@ import type { AIProvider } from "../providers/openai";
 import type { ShelfHit } from "../../shared/shelf";
 import { fetchPubMedRecords, PUBMED_PAGE, searchPubMedPage, type PubMedRecord } from "../search/pubmed-search";
 import type { FetchLike } from "../search/web-search";
+import { analyze } from "./structure";
 /** Local shelf lookups. They never call an API, so they sit outside the 40-call budget. */
 export interface ShelfSource {
   enabled(): boolean;
@@ -61,6 +62,8 @@ const LINKED_ORIGIN = "PubMed 의미 이웃";
 /** Each keyword search costs 10 OpenAlex credits and one of the 40 calls the citation tasks also need. */
 const INITIAL_QUERIES = 3;
 const LINKED_SIZES: LinkedSize[] = [20, 50, 100, 200];
+/** Modes that start from seeds, where the citation structure around them can be read. */
+const STRUCTURAL = ["related", "references", "commonReferences", "citedBy", "commonCiting"];
 export const linkedBoost = (score: number, seeds: number) =>
   Math.min(0.20, Math.max(0, score - 0.60) * 1.5) + Math.min(0.05, Math.max(0, seeds - 1) * 0.025);
 export class Discovery {
@@ -640,6 +643,9 @@ export class Discovery {
       anchors,
       profile?.queries?.join(" ") || profile?.question || run.query,
     );
+    const structure = STRUCTURAL.includes(run.mode) && basis.length
+      ? analyze(basis, entries.map((e) => e.work))
+      : null;
     const citing = new Map<string, Work[]>();
     for (const entry of entries)
       for (const ref of entry.work.references || []) {
@@ -685,6 +691,9 @@ export class Discovery {
           ? (content.score || 0) + linkedBoost(evidence.linked.score, evidence.linked.seedIds.length)
           : content.score;
         evidence.reasons = [];
+        const area = structure?.checks.get(work.id);
+        if (area) evidence.structure = { coupling: area.coupling, checked: area.checked };
+        else delete evidence.structure;
         if (evidence.shelf) evidence.reasons.push(`내 서고 · ${evidence.shelf.folder || "수신함"}`);
         if (evidence.linked) evidence.reasons.push(evidence.linked.seedIds.length > 1
           ? `PubMed 의미 이웃 · 출발 문헌 ${evidence.linked.seedIds.length}편 공통`
@@ -715,6 +724,10 @@ export class Discovery {
           evidence.reasons.push(
             `초기 관심 ${content.seedIds.length}편과 텍스트·주제 겹침`,
           );
+        if (area?.checked)
+          evidence.reasons.push(area.coupling
+            ? `출발 문헌 분야의 기반 문헌 ${area.coupling}편 인용`
+            : "출발 문헌 분야의 기반 문헌을 인용하지 않음 · 다른 분야일 수 있음");
         if (content.deferred)
           evidence.reasons.push("초록 부족 · 관련성 판단 보류");
         if (work.references === null)
@@ -722,7 +735,8 @@ export class Discovery {
         const score =
           (evidence.score || 0) +
           Math.min(0.15, evidence.seedIds.length * 0.025) +
-          Math.min(0.03, Math.log1p(work.citations || 0) / 400);
+          Math.min(0.03, Math.log1p(work.citations || 0) / 400) +
+          (area?.checked ? (area.coupling ? Math.min(0.06, area.coupling * 0.015) : -0.1) : 0);
         this.library.updateEvidence(run.id, work.id, evidence, score);
       }
     });
