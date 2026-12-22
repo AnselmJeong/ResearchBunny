@@ -36,7 +36,7 @@ import type { FetchLike } from "../search/web-search";
 import { GenealogyAI, Meter } from "./llm";
 import { EMPTY_OUTPUTS, GenealogyStore, slug } from "./store";
 import { SECTION_SCHEMA, chapterMarkdown, numberPool, parseSection, sectionInput, sectionInstruction } from "./writer";
-import { EPUB_CSS, assemble, citeprocWarnings, familyFirst, reviewChecks, runTool, typstFont } from "./render";
+import { EPUB_CSS, assemble, citeprocWarnings, familyFirst, renderFiles, reviewChecks, runTool } from "./render";
 import { VANCOUVER_CSL } from "./csl";
 import { jatsText, pdfText, readingText, type PaperText } from "./sections";
 import { europePmcIds, europePmcXml, pmcidOf, typeFromMetadata } from "./sources";
@@ -1480,28 +1480,17 @@ export class GenealogyEngine {
     this.progress(g, { message: "원고와 bib 정리 중", done: 0, total: 3 });
     const files = await this.assembleFiles(g);
     const outputs: GenealogyOutputs = { markdown: join(g.workspace, files.markdown), bib: join(g.workspace, files.bib), epub: null, pdf: null, renderedAt: now(), errors: [], cited: files.cited };
-    if (!tools.pandoc) outputs.errors.push("pandoc을 찾지 못해 EPUB·PDF를 만들지 못했습니다. Homebrew로 pandoc을 설치하면(brew install pandoc) 다음 렌더에서 만듭니다.");
-    else {
-      this.progress(g, { message: "EPUB 만드는 중", done: 1, total: 3 });
-      const epub = `build/${files.name}.epub`;
-      const result = await runTool(tools.pandoc, [files.markdown, "-f", "markdown-smart", "--citeproc", "--toc", "--toc-depth=2", "--split-level=1", "--css=build/epub.css", "-o", epub], g.workspace, signal);
-      if (result.code === 0) outputs.epub = join(g.workspace, epub);
-      else outputs.errors.push(`EPUB: ${result.stderr.trim().split("\n").slice(-4).join(" ")}`);
-      if (!tools.typst) outputs.errors.push("typst를 찾지 못해 PDF를 만들지 못했습니다(brew install typst).");
-      else {
-        this.progress(g, { message: "PDF 만드는 중", done: 2, total: 3 });
-        const font = await typstFont(tools.typst, signal);
-        const pdf = `build/${files.name}.pdf`;
-        const made = await runTool(
-          tools.pandoc,
-          [files.markdown, "-f", "markdown-smart", "--citeproc", "--toc", "--toc-depth=2", `--pdf-engine=${tools.typst}`, "-V", `mainfont=${font}`, "-V", "papersize=a4", "-V", "fontsize=10.5pt", "-o", pdf],
-          g.workspace,
-          signal,
-        );
-        if (made.code === 0) outputs.pdf = join(g.workspace, pdf);
-        else outputs.errors.push(`PDF: ${made.stderr.trim().split("\n").slice(-4).join(" ")}`);
-      }
-    }
+    const made = await renderFiles({
+      tools,
+      workspace: g.workspace,
+      markdown: files.markdown,
+      name: files.name,
+      signal,
+      onStep: (step) => this.progress(g, step === "epub" ? { message: "EPUB 만드는 중", done: 1, total: 3 } : { message: "PDF 만드는 중", done: 2, total: 3 }),
+    });
+    outputs.epub = made.epub;
+    outputs.pdf = made.pdf;
+    outputs.errors.push(...made.errors);
     this.store.state(g.id, "outputs", outputs);
     this.progress(g, { done: 3, total: 3 });
     return [outputs.epub && "EPUB", outputs.pdf && "PDF", "Markdown·bib"].filter(Boolean).join("·") + ` · 인용 문헌 ${files.cited}편${outputs.errors.length ? ` · 오류 ${outputs.errors.length}건` : ""}`;

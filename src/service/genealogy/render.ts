@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { join } from "node:path";
 import type { CheckItem, Genealogy, GenealogyPaper, Outline } from "../../shared/genealogy";
 import { NUMERIC_CITATION, citedKeys } from "../../shared/citations";
 import { PARTICLES } from "../../shared/domain";
@@ -51,7 +52,7 @@ export async function typstFont(typst: string, signal: AbortSignal): Promise<str
   }
 }
 
-const yaml = (value: string) => JSON.stringify(value);
+export const yaml = (value: string) => JSON.stringify(value);
 
 /**
  * "Robin L. Carhart-Harris" as "Carhart-Harris, Robin L.", so a citation style
@@ -97,6 +98,45 @@ table { border-collapse: collapse; font-size: 0.9em; }
 td, th { border: 1px solid #ccc; padding: 0.3em 0.5em; vertical-align: top; }
 .references div { margin-bottom: 0.5em; }
 `;
+
+/** Renders a Pandoc document in the workspace to build/<name>.epub and .pdf; what fails is reported, not thrown. */
+export async function renderFiles(input: {
+  tools: { pandoc: string | null; typst: string | null };
+  workspace: string;
+  markdown: string;
+  name: string;
+  signal: AbortSignal;
+  onStep: (step: "epub" | "pdf") => void;
+}): Promise<{ epub: string | null; pdf: string | null; errors: string[] }> {
+  const { tools, workspace, markdown, name, signal } = input;
+  const out = { epub: null as string | null, pdf: null as string | null, errors: [] as string[] };
+  const tail = (stderr: string) => stderr.trim().split("\n").slice(-4).join(" ");
+  if (!tools.pandoc) {
+    out.errors.push("pandoc을 찾지 못해 EPUB·PDF를 만들지 못했습니다. Homebrew로 pandoc을 설치하면(brew install pandoc) 다음 렌더에서 만듭니다.");
+    return out;
+  }
+  input.onStep("epub");
+  const epub = `build/${name}.epub`;
+  const result = await runTool(tools.pandoc, [markdown, "-f", "markdown-smart", "--citeproc", "--toc", "--toc-depth=2", "--split-level=1", "--css=build/epub.css", "-o", epub], workspace, signal);
+  if (result.code === 0) out.epub = join(workspace, epub);
+  else out.errors.push(`EPUB: ${tail(result.stderr)}`);
+  if (!tools.typst) {
+    out.errors.push("typst를 찾지 못해 PDF를 만들지 못했습니다(brew install typst).");
+    return out;
+  }
+  input.onStep("pdf");
+  const font = await typstFont(tools.typst, signal);
+  const pdf = `build/${name}.pdf`;
+  const made = await runTool(
+    tools.pandoc,
+    [markdown, "-f", "markdown-smart", "--citeproc", "--toc", "--toc-depth=2", `--pdf-engine=${tools.typst}`, "-V", `mainfont=${font}`, "-V", "papersize=a4", "-V", "fontsize=10.5pt", "-o", pdf],
+    workspace,
+    signal,
+  );
+  if (made.code === 0) out.pdf = join(workspace, pdf);
+  else out.errors.push(`PDF: ${tail(made.stderr)}`);
+  return out;
+}
 
 const EXCLUSIVE = /(최초|처음으로|유일(?:하게|한)?|오직|가장 먼저|\bfirst\b|\bonly\b|\bsole\b)/i;
 

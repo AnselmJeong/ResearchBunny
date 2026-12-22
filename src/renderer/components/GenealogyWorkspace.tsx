@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { BookOpen, Check, CircleDashed, FileText, FolderOpen, LoaderCircle, Pause, PenLine, Play, RotateCcw, Save, Square, Trash2, TriangleAlert, Undo2, X } from "lucide-react";
+import { ArrowLeft, BookOpen, Check, CircleDashed, FileText, FolderOpen, LoaderCircle, Pause, PenLine, Play, RotateCcw, Save, Square, Trash2, TriangleAlert, Undo2, X } from "lucide-react";
 import {
   BRANCH_STATUS,
   ORIGINS,
@@ -619,7 +619,7 @@ function Finished({ view, onOpen, onReveal, onChecks, onClose }: { view: Genealo
   );
 }
 
-export function GenealogyWorkspace({ id, onError, onDeleted, app }: { id: string; onError: (error: unknown) => void; onDeleted: () => void; app: Pick<Settings, "codexModel" | "claudeModel" | "ollamaModel"> }) {
+export function GenealogyWorkspace({ id, onError, onBack, onDeleted, app }: { id: string; onBack: () => void; onError: (error: unknown) => void; onDeleted: () => void; app: Pick<Settings, "codexModel" | "claudeModel" | "ollamaModel"> }) {
   const [view, setView] = useState<GenealogyView | null>(null);
   const [tab, setTab] = useState<Tab>("papers");
   const [draft, setDraft] = useState<GenealogySettings | null>(null);
@@ -653,6 +653,10 @@ export function GenealogyWorkspace({ id, onError, onDeleted, app }: { id: string
     <div className="genealogy">
       <div className="workspace-heading">
         <div>
+          <button className="text-button archive-breadcrumb" onClick={onBack}>
+            <ArrowLeft size={13} />
+            리서치
+          </button>
           <div className="eyebrow">GENEALOGY · {view.collectionName}</div>
           <h1>
             {g.title}

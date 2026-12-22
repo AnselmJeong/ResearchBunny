@@ -92,6 +92,6 @@ caffeinate -i bun scripts/passages.ts --worker <dist/runtime 사본>/pdf-worker.
 
 ## 다음 단계
 
-- 3단계: 계보 리포트의 개요 → 섹션 → 집필 → CSL 렌더링을 질문에서 시작하도록 바꾸고, 섹션마다 구절을 찾아 `[@citekey, p. N]`으로 인용한다.
+- 3단계(2026-12-22 완료, [리서치 리포트](research-report.md)): 계보 리포트의 개요 → 섹션 → 집필 → CSL 렌더링을 질문에서 시작하도록 바꾸고, 섹션마다 구절을 찾아 `[@citekey, p. N]`으로 인용한다.
 - 스캔본 OCR(macOS Vision), 리더에서 구절 강조 표시.
 - 첫 검색 전에 부호 비트를 나눠서 미리 읽어 두기(서비스가 멈추지 않게).

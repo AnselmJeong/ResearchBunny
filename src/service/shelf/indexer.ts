@@ -1212,7 +1212,13 @@ export class Shelf {
     const a = row.attachment_id ? this.attachmentOrNull(row.attachment_id) : null;
     if (a) this.db.saveAttachment({ ...a, workId });
     this.ftsRefresh(workId);
-    if (old && old !== workId) this.dropWorkIfOrphan(old);
+    if (old && old !== workId) {
+      // A report that cites the file's paper follows it when the old record goes.
+      const cited = this.db.db.prepare("SELECT research_id,key FROM research_papers WHERE work_id=?").all(old) as { research_id: string; key: string }[];
+      this.dropWorkIfOrphan(old);
+      if (cited.length && !this.db.db.prepare("SELECT 1 FROM works WHERE id=?").get(old))
+        for (const c of cited) this.db.db.prepare("UPDATE research_papers SET work_id=? WHERE research_id=? AND key=?").run(workId, c.research_id, c.key);
+    }
   }
   /** Remove a provisional shelf work that nothing in any project, run or chat references. */
   dropWorkIfOrphan(id: string) {

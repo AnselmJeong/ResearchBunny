@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { CodexStatus, CodexModel } from "./codex";
 import type { ClaudeStatus } from "./claude";
+import type { Research, ResearchView } from "./research";
 import type { Genealogy, GenealogySummary, GenealogyView, Outline } from "./genealogy";
 import type { ChatSession, ChatThreadSummary } from "./chat";
 import type { PassageAnswer, PassageSearchResult, PassageStatus } from "./passages";
@@ -134,6 +135,25 @@ export const genealogySettingsSchema = z.object({
   maxCalls: z.number().int().min(10).max(5000),
   concurrency: z.number().int().min(1).max(8),
   csl: z.string().max(4096),
+});
+export const researchSettingsSchema = z.object({
+  question: z.string().trim().min(5).max(4000),
+  brief: z.string().max(4000),
+  reader: z.string().trim().max(300),
+  depth: z.enum(["quick", "standard", "deep"]),
+  scope: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("shelf") }),
+    z.object({ kind: z.literal("folder"), folderId: id }),
+    z.object({ kind: z.literal("archive") }),
+    z.object({ kind: z.literal("collection"), collectionId: id }),
+  ]),
+  expand: z.boolean(),
+  maxNew: z.number().int().min(0).max(100),
+  useBrowser: z.boolean(),
+  waitForPdfs: z.boolean(),
+  pauseAtPlan: z.boolean(),
+  routes: z.object({ light: route, cards: route, write: route }),
+  maxCalls: z.number().int().min(10).max(5000),
 });
 const criterion = z.object({ id: z.string().max(40).default(""), text: z.string().max(500) });
 const roleQuestion = z.object({ id: z.string().max(40).default(""), label: z.string().max(80).default(""), question: z.string().max(500) });
@@ -379,6 +399,22 @@ export const schemas = {
   genealogyDelete: z.object({ id }),
   genealogyReveal: z.object({ id }),
   chooseGenealogyFolder: z.object({}),
+  /** A deep report on a question; it starts at once unless `start` is false. */
+  researchCreate: z.object({ projectId: id, settings: researchSettingsSchema.partial().required({ question: true }), start: z.boolean().default(true) }),
+  researchView: z.object({ id }),
+  researchUpdate: z.object({ id, title: z.string().trim().min(1).max(200).optional(), settings: researchSettingsSchema.partial().optional() }),
+  /** continue: from the first unfinished step. update: take in full texts that arrived and write anew. render: files only. */
+  researchStart: z.object({ id, mode: z.enum(["continue", "update", "render"]).default("continue") }),
+  researchCancel: z.object({ id }),
+  /** The person's questions and searches; what was collected for the earlier ones is dropped. */
+  researchPlanSave: z.object({ id, questions: z.array(z.object({ id: z.string().max(20).optional(), question: z.string().trim().min(3).max(500), queries: z.array(z.string().trim().max(200)).max(6), counter: z.string().trim().max(200).default("") })).min(1).max(15) }),
+  /** Do without a paper that has to be downloaded by hand, or ask for it again. */
+  researchRequest: z.object({ id, key: z.string().min(1).max(300), waived: z.boolean() }),
+  /** Changes one section as asked, checks its citations and makes the files again. */
+  researchRewrite: z.object({ id, uid: id, request: z.string().trim().min(2).max(2000) }),
+  researchOpenOutput: z.object({ id, kind: z.enum(["epub", "pdf", "markdown", "bib"]) }),
+  researchReveal: z.object({ id }),
+  researchDelete: z.object({ id }),
   ollamaModels: z.object({}),
   chatSession: z.object(chatTarget),
   chatSend: z.object({ ...chatTarget, requestId: id, message: z.string().trim().min(1).max(8000), searchEnabled: z.boolean() }),
@@ -501,6 +537,7 @@ export type Command = keyof typeof schemas;
 const READ_ONLY = new Set<Command>([
   "pdfInfo", "pdfReadChunk", "chatThreads", "chatSession", "chatSend", "chatCancel", "chatClear", "chatOpenSource", "ollamaModels",
   "claudeStatus", "claudeModels", "codexModels", "genealogies", "genealogyView", "genealogyReveal", "chooseGenealogyFolder", "genealogyChapter", "genealogyOpenOutput",
+  "researchView", "researchOpenOutput", "researchReveal",
   "screeningState", "screeningDraft", "evidenceTable", "exportEvidence", "scholarpenState",
   "snapshot", "projectStats", "list", "inspect", "attachments", "saveUi", "duplicates", "exportPreview", "pdfExportPreview", "pdfDownloadPreview",
   "missingPdfs", "openChromeLogin", "shelfStatus", "shelfMovePreview", "shelfRelated", "shelfSearch", "workLinks", "shelfFile", "shelfReveal",
@@ -630,6 +667,17 @@ export interface Outputs {
   genealogyOpenOutput: void;
   genealogyDelete: void;
   genealogyReveal: void;
+  researchCreate: Research;
+  researchView: ResearchView;
+  researchUpdate: Research;
+  researchStart: Research;
+  researchCancel: void;
+  researchPlanSave: void;
+  researchRequest: void;
+  researchRewrite: Research;
+  researchOpenOutput: void;
+  researchReveal: void;
+  researchDelete: void;
   chooseGenealogyFolder: string | null;
   ollamaModels: string[];
   chatSession: ChatSession;
