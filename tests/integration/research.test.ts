@@ -11,13 +11,16 @@ import { GenealogyAI } from "../../src/service/genealogy/llm";
 import { GenealogyStore } from "../../src/service/genealogy/store";
 import { genealogyTools } from "../../src/service/genealogy/tools";
 import { hashFile } from "../../src/service/interchange/pdf";
+import { Shelf } from "../../src/service/shelf/indexer";
+import { folderId } from "../../src/service/shelf/scanner";
+import { OpenAlex } from "../../src/service/providers/openalex";
 import { ResearchEngine, type ResearchDeps } from "../../src/service/research/engine";
 import { ResearchStore } from "../../src/service/research/store";
-import { applyPatches, cutText, rankPassages, segments, sentencesOf, strayNumbers } from "../../src/service/research/text";
+import { applyPatches, cutText, dropNumericCitations, rankPassages, segments, sentencesOf, strayNumbers } from "../../src/service/research/text";
 import { escapeMarkdown } from "../../src/service/research/report";
 import { DEFAULT_AI } from "../../src/service/providers/openai";
 import { blankWork } from "../../src/shared/domain";
-import { citationNumbers, defaultResearchSettings, evidenceIds, type ResearchSettings } from "../../src/shared/research";
+import { citationNumbers, defaultResearchSettings, evidenceIds, expandRanges, type ResearchSettings } from "../../src/shared/research";
 import { AppError, DEFAULT_FILTERS, now, type AppEvent, type Run, type Work } from "../../src/shared/types";
 import { WORKER, makePdf } from "./genealogy-helpers";
 
@@ -507,5 +510,181 @@ test("stopping ends the job at once and keeps what was made", async () => {
     expect(f.store.state(r.id, "evidence")!.length).toBeGreaterThan(0);
   } finally {
     await f.close();
+  }
+});
+
+test("a changed plan drops the old report, so no old citation can point at new evidence", async () => {
+  const g = await fixture(fakeAI({ judge: () => { throw new AppError("BUDGET", "limit"); } }));
+  try {
+    const engine = g.engine();
+    const r = engine.create(g.projectId, g.settings({ expand: false }));
+    engine.start(r.id, "continue");
+    let view = await settle(engine, r.id);
+    const file = view.outputs.markdown!;
+    const uid = view.synthesis!.sections[1].uid;
+    engine.update(r.id, { settings: { expand: true } });
+    engine.savePlan(r.id, [{ id: "Q1", question: "고친 질문인가?", queries: ["other"], counter: "" }]);
+    view = engine.view(r.id);
+    expect(view).toMatchObject({ evidence: [], synthesis: null, texts: {} });
+    // The counter-search the person cleared stays cleared.
+    expect(view.questions[0].counter).toBe("");
+    expect(existsSync(file)).toBe(true);
+    // Stopped after new evidence was collected, there is no section to change yet.
+    engine.start(r.id, "continue");
+    view = await settle(engine, r.id);
+    expect(view.evidence.length).toBeGreaterThan(0);
+    expect(() => engine.rewrite(r.id, uid, "고쳐 주세요")).toThrow();
+  } finally {
+    await g.close();
+  }
+}, 30000);
+
+test("a section changed on request but stopped before its check is checked on continue", async () => {
+  let spent = false;
+  const g = await fixture(fakeAI({
+    check: (input) => {
+      if (spent) throw new AppError("BUDGET", "limit");
+      return { sentences: input.sentences.map((s: { n: number; cites: string[] }) => ({ n: s.n, verdict: s.cites.length ? "supported" : "neutral", note: "", fix: "" })) };
+    },
+  }));
+  try {
+    const engine = g.engine();
+    const r = engine.create(g.projectId, g.settings({ expand: false }));
+    engine.start(r.id, "continue");
+    let view = await settle(engine, r.id);
+    spent = true;
+    engine.rewrite(r.id, view.synthesis!.sections[0].uid, "고쳐 주세요");
+    view = await settle(engine, r.id);
+    expect(view.research.completed.review).toBeUndefined();
+    expect(view.research.completed.render).toBeUndefined();
+    spent = false;
+    const before = g.ai.calls.length;
+    engine.start(r.id, "continue");
+    view = await settle(engine, r.id);
+    expect(g.ai.calls.slice(before).map((c) => c.stage)).toContain("check");
+    expect(view.research.job!.status).toBe("completed");
+    expect(view.research.completed.render).toBeTruthy();
+  } finally {
+    await g.close();
+  }
+}, 30000);
+
+test("a scanned PDF is tried once and asked for again; a readable one is then taken in", async () => {
+  const g = await fixture();
+  try {
+    const engine = g.engine();
+    const r = engine.create(g.projectId, g.settings());
+    engine.start(r.id, "continue");
+    let view = await settle(engine, r.id);
+    const asked = view.papers.find((p) => p.request)!;
+    const paper = () => view.papers.find((p) => p.key === asked.key)!;
+    await g.attach(g.db.get(asked.workId!), [""]);
+    view = engine.view(r.id);
+    expect(paper().received).toBe(true);
+    engine.start(r.id, "update");
+    view = await settle(engine, r.id);
+    expect(paper()).toMatchObject({ basis: "abstract", received: false });
+    expect(paper().request!.message).toContain("텍스트를 읽지 못했습니다");
+    // A second file with text counts, though the scan is still attached first.
+    await g.attach(g.db.get(asked.workId!), [`Results\n${PAYWALLED.match(/.{1,80}(\s|$)/g)!.join("\n")}`]);
+    view = engine.view(r.id);
+    expect(paper().received).toBe(true);
+    engine.start(r.id, "update");
+    view = await settle(engine, r.id);
+    expect(paper()).toMatchObject({ basis: "pdf", request: null });
+    const attachment = g.db.attachments(asked.workId!).at(-1)!;
+    expect(view.evidence.find((e) => e.key === asked.key)).toMatchObject({ basis: "pdf", page: 1, attachmentId: expect.any(String) });
+    expect(g.db.attachments(asked.workId!).map((a) => a.id)).toContain(attachment.id);
+  } finally {
+    await g.close();
+  }
+}, 30000);
+
+test("an abstract serving two questions is read for the second after a pause between them", async () => {
+  let spent = true;
+  const g = await fixture(fakeAI({
+    judge: (input) => ({ papers: input.candidates.filter((c: { id: string }) => c.id === "W11").map((c: { id: string }) => ({ id: c.id, relevance: 0.9, questions: ["Q1", "Q2"], essential: true, reason: "x" })) }),
+    evidence: async (input) => {
+      if (input.passages[0].text.startsWith("A meta") && input.subQuestion.includes("늘리면") && spent) {
+        await Bun.sleep(100);
+        throw new AppError("BUDGET", "limit");
+      }
+      return { findings: input.passages.map((p: { n: number; text: string }) => ({ n: p.n, claim: "결과를 보고했다", quote: p.text.slice(0, 70), kind: "", stance: "supports" })), finding: "x", sufficient: false, gaps: [{ need: "need", query: "query one" }] };
+    },
+  }));
+  try {
+    const engine = g.engine();
+    const r = engine.create(g.projectId, g.settings());
+    engine.start(r.id, "continue");
+    let view = await settle(engine, r.id);
+    expect(view.research.completed.expand).toBeUndefined();
+    spent = false;
+    engine.start(r.id, "continue");
+    view = await settle(engine, r.id);
+    const asked = view.papers.find((p) => p.request)!;
+    expect(view.evidence.filter((e) => e.key === asked.key).flatMap((e) => e.questions).sort()).toEqual(["Q1", "Q2"]);
+  } finally {
+    await g.close();
+  }
+}, 30000);
+
+test("a correction of two sentences is counted as two open sentences", async () => {
+  const g = await fixture(fakeAI({
+    section: (i) => ({ markdown: `과장이다 [${i.evidence[0].id}]. ${"해석을 덧붙인다. ".repeat(8)}`, summary: "" }),
+    check: (i) => ({ sentences: i.sentences.map((s: { n: number; text: string; cites: string[] }) => /과장|첫/.test(s.text)
+      ? { n: s.n, verdict: "partial", note: "n", fix: `첫 문장이다 [${s.cites[0]}]. 첫 둘째이다 [${s.cites[0]}].` }
+      : { n: s.n, verdict: s.cites.length ? "supported" : "neutral", note: "", fix: "" }) }),
+  }));
+  try {
+    const engine = g.engine();
+    const r = engine.create(g.projectId, g.settings({ expand: false }));
+    engine.start(r.id, "continue");
+    const { review } = await settle(engine, r.id);
+    expect(review!.flags.length).toBeGreaterThan(0);
+    const open = review!.flags.filter((f) => f.kind === "partial");
+    expect(open.length).toBeGreaterThan(1);
+    expect(review!.supported + open.length).toBe(review!.cited);
+  } finally {
+    await g.close();
+  }
+}, 30000);
+
+test("a ledger too long for one prompt keeps every paper, late ones included", async () => {
+  const g = await fixture();
+  try {
+    const item = (n: number, key: string) => ({ id: `E${n}`, key, questions: ["Q1"] });
+    const all = [...Array.from({ length: 450 }, (_, i) => item(i + 1, `old${i % 5}`)), item(451, "late")];
+    const kept = (g.engine() as unknown as { shortlist(e: unknown[]): { id: string; key: string }[] }).shortlist(all);
+    expect(kept.length).toBe(400);
+    expect(kept.at(-1)!.id).toBe("E451");
+    expect(new Set(kept.map((e) => e.key)).size).toBe(6);
+  } finally {
+    await g.close();
+  }
+});
+
+test("ranges of markers are read, intervals are not citations, and a removed last bullet leaves nothing", () => {
+  expect(evidenceIds(expandRanges("관련된다 [E3–E5]."))).toEqual(["E3", "E4", "E5"]);
+  expect(dropNumericCitations("효과는 컸다 (95% CI [12, 34]) [3].")).toBe("효과는 컸다 (95% CI [12, 34]) .");
+  expect(applyPatches("도입.\n\n- 하나 [E1].\n- 둘 [E2].", [{ n: 2, action: "delete", text: "" }]).trimEnd()).toBe("도입.\n\n- 하나 [E1].");
+});
+
+test("a shelf file moved to another record takes its report citation along", async () => {
+  const g = await fixture();
+  try {
+    const shelf = new Shelf(g.db, new OpenAlex(g.db, () => undefined), "", () => {}, () => ({}));
+    const old = g.add({ title: "Provisional title", doi: "10.1/old", openalex: "W50" });
+    const kept = g.add({ title: "Published title", doi: "10.1/new", openalex: "W51" });
+    const at = new Date().toISOString();
+    g.db.db.prepare("INSERT INTO shelf_roots VALUES(?,?,?,?,?,NULL)").run("root", g.root, "Articles", "[]", at);
+    g.db.db.prepare("INSERT INTO shelf_folders VALUES(?,?,?,?,?,1)").run(folderId("root", ""), "root", "", null, "Articles");
+    g.db.db.prepare("INSERT INTO shelf_files VALUES(?,?,?,?,?,?,?,?,?,?,NULL,'resolved','ok','{}',?,NULL)").run("file", "root", folderId("root", ""), "a.pdf", 1, 1, "h", 1, 1, old.id, at);
+    const r = g.engine().create(g.projectId, g.settings());
+    g.store.savePaper(r.id, g.store.paperFrom(old, { origin: "shelf", basis: "pdf" }));
+    shelf.moveFile("file", kept.id);
+    expect(g.db.db.prepare("SELECT 1 FROM works WHERE id=?").get(old.id)).toBeFalsy();
+    expect(g.store.papers(r.id)[0].workId).toBe(kept.id);
+  } finally {
+    await g.close();
   }
 });

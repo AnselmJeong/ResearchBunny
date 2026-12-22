@@ -151,6 +151,8 @@ export interface ResearchEvidence {
   kind: string;
   stance: EvidenceStance;
   basis: ResearchBasis;
+  /** The PDF the page belongs to: a paper may hold a preprint and the published version. */
+  attachmentId?: string | null;
   /** 1-based PDF page; null for PMC full text and abstracts. */
   page: number | null;
   pageEnd: number | null;
@@ -164,6 +166,8 @@ export interface ResearchRequest {
   status: "needed" | "waived";
   /** Why the download failed. */
   message: string;
+  /** PDFs already tried that gave no text (scans, damaged files); only another file counts as received. */
+  tried?: string[];
 }
 export type ResearchPaperOrigin = "shelf" | "archive" | "new";
 export const RESEARCH_ORIGINS: Record<ResearchPaperOrigin, string> = { shelf: "서고", archive: "아카이브", new: "새로 추가" };
@@ -218,6 +222,8 @@ export interface ResearchSynthesis {
   tensions: ResearchTension[];
   limitations: string[];
   sections: ResearchSection[];
+  /** Evidence the report was planned from, when the ledger was too long to use whole. */
+  considered?: number;
 }
 
 export type FlagKind = "partial" | "uncited" | "removed" | "fixed" | "numbers" | "unchecked";
@@ -294,6 +300,14 @@ const MARK = /\s*\[\s*(E\d+(?:\s*[;,]\s*E\d+)*)\s*\]/g;
 export const evidenceIds = (text: string): string[] => [
   ...new Set([...text.matchAll(MARK)].flatMap((m) => m[1].split(/\s*[;,]\s*/))),
 ];
+/** "[E3–E5]" as "[E3; E4; E5]", which is how markers are read everywhere else. */
+export const expandRanges = (text: string) =>
+  text.replace(/\[[^\]\n]*\bE\d+[^\]\n]*\]/g, (mark) =>
+    mark.replace(/E(\d+)\s*[–—-]\s*E?(\d+)/g, (range, a: string, b: string) => {
+      const from = Number(a), to = Number(b);
+      return to > from && to - from <= 20 ? Array.from({ length: to - from + 1 }, (_, i) => `E${from + i}`).join("; ") : range;
+    }),
+  );
 export const withoutMarks = (text: string) => text.replace(MARK, "");
 /** Rewrites each marker from the ids in it; a marker left with nothing disappears. */
 export const mapMarks = (text: string, render: (ids: string[]) => string) =>

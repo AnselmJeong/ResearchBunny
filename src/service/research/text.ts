@@ -1,4 +1,5 @@
 import type { ResearchBasis } from "../../shared/research";
+import { NUMERIC_CITATION } from "../../shared/citations";
 import { checkedNumbers, foldText, numbersOf } from "../passages/answer";
 
 /** A piece of a paper the AI may take evidence from. */
@@ -7,6 +8,7 @@ export interface Passage {
   id: string;
   workId: string;
   basis: ResearchBasis;
+  attachmentId?: string | null;
   page: number | null;
   pageEnd: number | null;
   section: string;
@@ -140,9 +142,22 @@ export function applyPatches(markdown: string, patches: Patch[]): string {
     else if (patch.action === "insert_after") out.push(`${s.text} ${patch.text.trim()}`);
   }
   // A list item whose only sentence was removed leaves an empty bullet.
-  return out.join("").replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]*\n/gm, "").replace(/\n{3,}/g, "\n\n");
+  return out.join("").replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]*(?:\n|$)/gm, "").replace(/\n{3,}/g, "\n\n");
 }
 export const sentencesOf = (markdown: string) => segments(markdown).filter((s) => s.sentence).map((s) => s.text);
+
+/** Numeric citations like "[3]"; a bracketed interval ("95% CI [12, 34]") is a result, not a citation. */
+export const numericCitations = (text: string) =>
+  [...text.matchAll(NUMERIC_CITATION)].filter((m) => !/(?:\bCI|\bCrI|\bIQR|interval|range|구간|범위)[\s:,=은는이가]*$/i.test(text.slice(Math.max(0, m.index - 24), m.index)));
+export function dropNumericCitations(text: string): string {
+  let out = "";
+  let from = 0;
+  for (const m of numericCitations(text)) {
+    out += text.slice(from, m.index);
+    from = m.index + m[0].length;
+  }
+  return out + text.slice(from);
+}
 
 /** Numbers in `text` that none of the sources contain. */
 export function strayNumbers(text: string, sources: string[]): string[] {

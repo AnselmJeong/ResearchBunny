@@ -38,7 +38,7 @@ function Quote({ item, paper, onRead }: { item: ResearchEvidence; paper: Researc
       <div className="research-quote-meta">
         <span>{STANCES[item.stance]}{item.kind ? ` · ${item.kind}` : ""}</span>
         {item.page && paper?.workId
-          ? <button className="passage-page" onClick={() => onRead(paper.workId!, undefined, item.page!)}><BookOpenText size={11} /> {pageOf(item)}</button>
+          ? <button className="passage-page" onClick={() => onRead(paper.workId!, item.attachmentId ?? undefined, item.page!)}><BookOpenText size={11} /> {pageOf(item)}</button>
           : <span className="badge warning">{pageOf(item)}</span>}
       </div>
     </div>
@@ -98,7 +98,7 @@ function Report({ view, running, jump, onRead, onRewrite }: { view: ResearchView
           <section key={s.uid} data-section={s.uid}>
             <h2>
               {i + 1}. {s.title}
-              {s.written && <button className="text-button" disabled={running} title="바라는 점을 적어 이 절만 고칩니다" onClick={() => { setEditing(editing === s.uid ? null : s.uid); setRequest(""); }}><PenLine size={12} /> 고치기</button>}
+              {s.written && <button className="text-button" disabled={running || !view.research.completed.write} title="바라는 점을 적어 이 절만 고칩니다" onClick={() => { setEditing(editing === s.uid ? null : s.uid); setRequest(""); }}><PenLine size={12} /> 고치기</button>}
             </h2>
             {editing === s.uid && (
               <form className="research-rewrite" onSubmit={(e) => {
@@ -139,13 +139,13 @@ function Report({ view, running, jump, onRead, onRewrite }: { view: ResearchView
   );
 }
 
-function Plan({ view, running, onSave }: { view: ResearchView; running: boolean; onSave: (questions: { id?: string; question: string; queries: string[] }[]) => Promise<boolean> }) {
-  const [draft, setDraft] = useState<{ key: string; id?: string; question: string; queries: string }[] | null>(null);
+function Plan({ view, running, onSave }: { view: ResearchView; running: boolean; onSave: (questions: { id?: string; question: string; queries: string[]; counter: string }[]) => Promise<boolean> }) {
+  const [draft, setDraft] = useState<{ key: string; id?: string; question: string; queries: string; counter: string }[] | null>(null);
   const [saving, setSaving] = useState(false);
   if (draft)
     return (
       <div className="research-plan-edit">
-        <p className="subtle">검색어는 영어로 한 줄에 하나씩 적습니다. 저장하면 모은 근거를 비우고, 이어서 진행할 때 새 계획으로 다시 찾습니다. 지금 있는 리포트 글은 새로 쓸 때까지 남습니다.</p>
+        <p className="subtle">검색어는 영어로 한 줄에 하나씩 적습니다. 저장하면 모은 근거와 이 화면의 글을 비우고, 이어서 진행할 때 새 계획으로 다시 찾습니다. 이미 만든 파일은 작업 폴더에 남습니다.</p>
         {draft.map((q, i) => (
           <fieldset key={q.key}>
             <div className="inline-actions">
@@ -153,13 +153,14 @@ function Plan({ view, running, onSave }: { view: ResearchView; running: boolean;
               <button className="icon-button" aria-label={`하위 질문 ${i + 1} 빼기`} disabled={draft.length < 2} onClick={() => setDraft(draft.filter((x) => x !== q))}><Trash2 size={14} /></button>
             </div>
             <textarea aria-label={`하위 질문 ${i + 1} 검색어`} rows={3} value={q.queries} onChange={(e) => setDraft(draft.map((x) => (x === q ? { ...x, queries: e.target.value } : x)))} placeholder="sleep spindle density memory consolidation" />
+            <input className="research-counter" aria-label={`하위 질문 ${i + 1} 반대 결과 검색어`} value={q.counter} onChange={(e) => setDraft(draft.map((x) => (x === q ? { ...x, counter: e.target.value } : x)))} placeholder="반대 결과를 찾는 검색어 (비우면 찾지 않음)" />
           </fieldset>
         ))}
         <div className="inline-actions">
-          <button className="text-button" disabled={draft.length >= 15} onClick={() => setDraft([...draft, { key: crypto.randomUUID(), question: "", queries: "" }])}><Plus size={13} /> 질문 추가</button>
+          <button className="text-button" disabled={draft.length >= 15} onClick={() => setDraft([...draft, { key: crypto.randomUUID(), question: "", queries: "", counter: "" }])}><Plus size={13} /> 질문 추가</button>
           <button className="primary" disabled={saving || running || draft.some((q) => q.question.trim().length < 3)} onClick={() => {
             setSaving(true);
-            void onSave(draft.map((q) => ({ id: q.id, question: q.question, queries: q.queries.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 6) }))).then((ok) => { if (ok) setDraft(null); }).finally(() => setSaving(false));
+            void onSave(draft.map((q) => ({ id: q.id, question: q.question, queries: q.queries.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 6), counter: q.counter }))).then((ok) => { if (ok) setDraft(null); }).finally(() => setSaving(false));
           }}><Save size={14} /> 계획 저장</button>
           <button onClick={() => setDraft(null)}>취소</button>
         </div>
@@ -169,7 +170,7 @@ function Plan({ view, running, onSave }: { view: ResearchView; running: boolean;
   return (
     <>
       <div className="inline-actions">
-        <button disabled={running} onClick={() => setDraft(view.questions.map((q) => ({ key: q.id, id: q.id, question: q.question, queries: [...q.queries, q.counter].filter(Boolean).join("\n") })))}><PenLine size={14} /> 계획 고치기</button>
+        <button disabled={running} onClick={() => setDraft(view.questions.map((q) => ({ key: q.id, id: q.id, question: q.question, queries: q.queries.join("\n"), counter: q.counter })))}><PenLine size={14} /> 계획 고치기</button>
       </div>
       <ol className="research-questions">
         {view.questions.map((q) => (

@@ -21,6 +21,7 @@ import {
   RESEARCH_STEPS,
   RESEARCH_STEP_NAMES,
   evidenceIds,
+  expandRanges,
   mapMarks,
   reportOrder,
   withoutMarks,
@@ -37,7 +38,6 @@ import {
   type ResearchSynthesis,
   type ResearchView,
 } from "../../shared/research";
-import { NUMERIC_CITATION } from "../../shared/citations";
 import {
   CHECK_INSTRUCTION,
   CHECK_SCHEMA,
@@ -69,7 +69,7 @@ import {
 import { PaperReader } from "./reader";
 import { bibliography, reportFileName, reportMarkdown } from "./report";
 import { EMPTY_RESEARCH_OUTPUTS, type ResearchStore } from "./store";
-import { applyPatches, rankPassages, sentencesOf, strayNumbers, type Passage, type Patch } from "./text";
+import { applyPatches, dropNumericCitations, numericCitations, rankPassages, sentencesOf, strayNumbers, type Passage, type Patch } from "./text";
 
 export interface ResearchDeps {
   db: Library;
@@ -177,7 +177,7 @@ export class ResearchEngine {
 
   /** Read without its full text, and a PDF is there now. */
   private received(p: ResearchPaper) {
-    return !!p.workId && !!p.request && (p.basis === "abstract" || p.basis === "none") && this.deps.db.attachments(p.workId).some((a) => a.exists && existsSync(a.path));
+    return !!p.workId && !!p.request && (p.basis === "abstract" || p.basis === "none") && this.deps.db.attachments(p.workId).some((a) => a.exists && !p.request!.tried?.includes(a.hash) && existsSync(a.path));
   }
 
   private scopeName(r: Research) {
@@ -216,8 +216,8 @@ export class ResearchEngine {
     this.store.remove(id);
   }
 
-  /** The person's version of the questions; what was collected for the old ones is dropped. */
-  savePlan(id: string, questions: { id?: string; question: string; queries: string[] }[]) {
+  /** The person's version of the questions; what was collected and written for the old ones is dropped. */
+  savePlan(id: string, questions: { id?: string; question: string; queries: string[]; counter?: string }[]) {
     if (this.active.has(id)) throw new AppError("BUSY", "진행 중에는 조사 계획을 바꿀 수 없습니다.");
     const r = this.store.get(id);
     const prior = new Map((this.store.state(id, "questions") ?? []).map((q) => [q.id, q]));
@@ -233,9 +233,11 @@ export class ResearchEngine {
         const old = q.id ? prior.get(q.id) : undefined;
         const text = q.question.trim();
         const queries = q.queries.map((x) => x.trim()).filter(Boolean);
-        return this.question(old?.id ?? fresh(), text, old?.why ?? "", queries.length ? queries : [text], old?.counter ?? "");
+        return this.question(old?.id ?? fresh(), text, old?.why ?? "", queries.length ? queries : [text], q.counter?.trim() ?? "");
       }));
-      this.store.setState(id, "evidence", null);
+      // The report cites the evidence dropped here, so it goes too; its files stay in the workspace.
+      for (const key of ["evidence", "synthesis", "review", "reviewed"] as const) this.store.setState(id, key, null);
+      this.store.clearTexts(id);
       this.store.setState(id, "rounds", null);
       this.store.setState(id, "judged", null);
       this.store.clearPapers(id);
@@ -273,6 +275,7 @@ export class ResearchEngine {
     const r = this.store.get(id);
     const synthesis = this.store.state(id, "synthesis");
     if (!synthesis?.sections.some((s) => s.uid === uid && s.written)) throw new AppError("NOT_FOUND", "고칠 절을 찾을 수 없습니다.");
+    if (!r.completed.write) throw new AppError("NOT_READY", "리포트를 새로 쓰는 중입니다. 이어서 진행해 끝낸 뒤 절을 고치세요.");
     this.free();
     return this.launch(r, "write", async (signal, meter) => {
       const section = synthesis.sections.find((s) => s.uid === uid)!;
@@ -283,9 +286,13 @@ export class ResearchEngine {
       review.flags = review.flags.filter((f) => f.section !== uid);
       this.store.setState(id, "review", review);
       await this.checkSection(r, uid, signal, meter);
+      this.finishReview(id, uid);
+      // A review stopped halfway through other sections still has them to do.
+      if (["summary", ...synthesis.sections.map((s) => s.uid)].every((x) => this.store.state(id, "reviewed")?.includes(x))) r.completed.review = now();
       this.tally(id);
       this.progress(r, { step: "render", message: "파일 만드는 중", calls: meter.calls });
       const summary = await this.render(r, signal);
+      if (r.completed.review) r.completed.render = now();
       this.progress(r, { status: "completed", calls: meter.calls, message: `절을 고쳤습니다 · ${summary}` });
     });
   }
@@ -478,7 +485,7 @@ export class ResearchEngine {
         if (!scope && result.coverage.total && !result.coverage.docs) throw new Pause("서고 PDF의 본문 색인이 아직 없습니다. 설정 → 서고에서 본문 색인을 켜고, 색인이 진행된 뒤 이어서 진행하세요.");
         lists.push(result.hits.map((h) => {
           const id = `s${h.passageId}`;
-          hits.set(id, { id, workId: h.workId, basis: "pdf", page: h.page, pageEnd: h.pageEnd, section: h.section, text: h.text });
+          hits.set(id, { id, workId: h.workId, basis: "pdf", attachmentId: h.attachmentId, page: h.page, pageEnd: h.pageEnd, section: h.section, text: h.text });
           return id;
         }));
       }
@@ -557,7 +564,7 @@ export class ResearchEngine {
         if (!same.questions.includes(questionId)) same.questions.push(questionId);
         // The same finding, now read in the full text: the citation gains its page.
         if (same.basis === "abstract" && f.passage.basis !== "abstract")
-          Object.assign(same, { quote: f.quote.trim(), basis: f.passage.basis, page: f.passage.page, pageEnd: f.passage.pageEnd, section: f.passage.section, text: f.passage.text.slice(0, 2400) });
+          Object.assign(same, { quote: f.quote.trim(), basis: f.passage.basis, attachmentId: f.passage.attachmentId ?? null, page: f.passage.page, pageEnd: f.passage.pageEnd, section: f.passage.section, text: f.passage.text.slice(0, 2400) });
         continue;
       }
       evidence.push({
@@ -569,6 +576,7 @@ export class ResearchEngine {
         kind: f.kind,
         stance: f.stance,
         basis: f.passage.basis,
+        attachmentId: f.passage.attachmentId ?? null,
         page: f.passage.page,
         pageEnd: f.passage.pageEnd,
         section: f.passage.section,
@@ -765,11 +773,11 @@ export class ResearchEngine {
       const got = await this.reader.read(work, pmcids.get(work.id) ?? null, signal);
       texts.set(p.key, got.passages);
       const full = got.basis === "pdf" || got.basis === "pmc";
-      const unreadable = !full && !lacking.includes(work);
+      const tried = this.deps.db.attachments(work.id).filter((a) => a.exists).map((a) => a.hash);
       read.push({
         ...p,
         basis: got.basis,
-        request: full ? null : { status: p.request?.status ?? "needed", message: unreadable ? "PDF에서 텍스트를 읽지 못했습니다(스캔본일 수 있음)." : why(p) },
+        request: full ? null : { status: p.request?.status ?? "needed", message: tried.length ? "PDF에서 텍스트를 읽지 못했습니다(스캔본일 수 있음). 텍스트가 있는 다른 PDF를 넣어 주세요." : why(p), ...(tried.length ? { tried } : {}) },
       });
       this.progress(r, { message: `새 논문 읽는 중 · ${++done}/${papers.length}편`, done, total: papers.length });
     });
@@ -779,7 +787,7 @@ export class ResearchEngine {
     await pool(this.questions(r.id), CONCURRENCY, async (q) => {
       signal.throwIfAborted();
       // An abstract already read from the collection has nothing new to give.
-      const mine = read.filter((p) => questionsOf(p).has(q.id) && !(p.basis === "abstract" && evidence.some((e) => e.key === p.key)));
+      const mine = read.filter((p) => questionsOf(p).has(q.id) && !(p.basis === "abstract" && evidence.some((e) => e.key === p.key && e.questions.includes(q.id))));
       const queries = [q.question, ...q.queries, q.counter, ...q.gaps.map((g) => g.query), ...q.gaps.map((g) => g.need)];
       const per = Math.max(2, Math.min(6, Math.floor(limit / Math.max(1, mine.length))));
       // Ranked within each paper, so a long one does not crowd out the others.
@@ -806,6 +814,17 @@ export class ResearchEngine {
 
   // --- synthesis ---
 
+  /** The evidence one prompt can hold. Every paper gives its first finding before any gives a second, the latest read first. */
+  private shortlist(evidence: ResearchEvidence[]): ResearchEvidence[] {
+    if (evidence.length <= LEDGER) return evidence;
+    const byPaper = new Map<string, ResearchEvidence[]>();
+    for (const e of evidence) byPaper.set(e.key, [...(byPaper.get(e.key) ?? []), e]);
+    const papers = [...byPaper.values()].reverse();
+    const kept = new Set<string>();
+    for (let i = 0; kept.size < LEDGER; i++) for (const own of papers) if (own[i] && kept.size < LEDGER) kept.add(own[i].id);
+    return evidence.filter((e) => kept.has(e.id));
+  }
+
   private ledger(r: Research, evidence: ResearchEvidence[]) {
     const papers = new Map(this.store.papers(r.id).map((p) => [p.key, p]));
     return evidence.map((e) => ({ id: e.id, paper: papers.has(e.key) ? paperLabel(papers.get(e.key)!) : e.key, kind: e.kind, readFrom: RESEARCH_BASIS[e.basis], stance: e.stance, questions: e.questions, claim: e.claim }));
@@ -813,7 +832,8 @@ export class ResearchEngine {
 
   private async synthesize(r: Research, signal: AbortSignal, meter: Meter): Promise<string> {
     const absorbed = await this.absorb(r, signal, meter);
-    const evidence = (this.store.state(r.id, "evidence") ?? []).slice(0, LEDGER);
+    const all = this.store.state(r.id, "evidence") ?? [];
+    const evidence = this.shortlist(all);
     if (!evidence.length) throw new Pause("질문에 답할 근거를 찾지 못했습니다. 조사 계획의 질문·검색어를 고치거나, 직접 받을 논문의 PDF를 넣고 이어서 진행하세요.");
     this.progress(r, { message: `근거 ${evidence.length}건으로 답과 목차를 정하는 중`, calls: meter.calls });
     const ids = new Set(evidence.map((e) => e.id));
@@ -844,6 +864,7 @@ export class ResearchEngine {
     });
     const synthesis: ResearchSynthesis = {
       ...plan,
+      considered: evidence.length,
       sections: plan.sections.map((s): ResearchSection => ({ ...s, uid: randomUUID(), summary: "", written: false, problem: "" })),
     };
     this.deps.db.transaction(() => {
@@ -853,7 +874,7 @@ export class ResearchEngine {
       this.store.clearTexts(r.id);
     });
     r.title = plan.title;
-    return `${absorbed ? `받은 원문 ${absorbed}편 반영 · ` : ""}절 ${synthesis.sections.length}개 · 쟁점 ${synthesis.tensions.length}개`;
+    return `${absorbed ? `받은 원문 ${absorbed}편 반영 · ` : ""}절 ${synthesis.sections.length}개 · 쟁점 ${synthesis.tensions.length}개${evidence.length < all.length ? ` · 근거 ${all.length}건 중 ${evidence.length}건 사용` : ""}`;
   }
 
   // --- write ---
@@ -873,18 +894,19 @@ export class ResearchEngine {
   }
 
   /** Markers must name listed evidence; the second answer has stray ones removed instead. */
-  private citedText(markdown: string, allowed: Set<string>, attempt: number): string {
-    const numeric = markdown.match(NUMERIC_CITATION) ?? [];
+  private citedText(draft: string, allowed: Set<string>, attempt: number): string {
+    const markdown = expandRanges(draft);
+    const numeric = numericCitations(markdown).map((m) => m[0]);
     const unknown = evidenceIds(markdown).filter((id) => !allowed.has(id));
     if (!attempt) {
       if (unknown.length) throw new Error(`ids not in evidence: ${unknown.join(", ")}`);
       if (numeric.length) throw new Error(`numeric citations are not allowed: ${numeric.slice(0, 5).join(" ")}; use [E12]`);
       if (/\[@/.test(markdown)) throw new Error("cite only as [E12]");
     }
-    const text = mapMarks(markdown, (ids) => {
+    const text = dropNumericCitations(mapMarks(markdown, (ids) => {
       const kept = [...new Set(ids)].filter((id) => allowed.has(id));
       return kept.length ? `[${kept.join("; ")}]` : "";
-    }).replace(NUMERIC_CITATION, "").replace(/\[@[^\]]*\]/g, "").trim();
+    })).replace(/\[@[^\]]*\]/g, "").trim();
     if (!evidenceIds(text).length) throw new Error("no sentence cites evidence");
     return text;
   }
@@ -894,7 +916,8 @@ export class ResearchEngine {
     const current = this.store.texts(r.id)[section.uid];
     const wanted = new Set([...section.evidence, ...(request ? evidenceIds(current ?? "") : [])]);
     // A request may ask for something the section did not use; the whole ledger is then open, by claim.
-    const items = request ? evidence.slice(0, LEDGER) : evidence.filter((e) => wanted.has(e.id));
+    const short = new Set(request ? this.shortlist(evidence).map((e) => e.id) : []);
+    const items = evidence.filter((e) => wanted.has(e.id) || short.has(e.id));
     const allowed = new Set(items.map((e) => e.id));
     const at = synthesis.sections.indexOf(section);
     const reply = await this.deps.ai.json({
@@ -924,6 +947,13 @@ export class ResearchEngine {
       this.store.setText(r.id, section.uid, reply.markdown);
       Object.assign(section, { written: true, problem: "", summary: reply.summary, evidence: [...new Set([...section.evidence, ...evidenceIds(reply.markdown)])] });
       this.store.setState(r.id, "synthesis", synthesis);
+      if (request) {
+        // Stopped before the check, "continue" has this section to check and the files to make.
+        delete r.completed.review;
+        delete r.completed.render;
+        this.store.setState(r.id, "reviewed", (this.store.state(r.id, "reviewed") ?? []).filter((x) => x !== section.uid));
+        this.store.save(r);
+      }
     });
   }
 
@@ -992,7 +1022,7 @@ export class ResearchEngine {
 
   private async criticise(r: Research, lens: string, signal: AbortSignal, meter: Meter) {
     const synthesis = this.store.state(r.id, "synthesis")!;
-    const evidence = (this.store.state(r.id, "evidence") ?? []).slice(0, LEDGER);
+    const evidence = this.shortlist(this.store.state(r.id, "evidence") ?? []);
     const texts = this.store.texts(r.id);
     const byId = new Map(evidence.map((e) => [e.id, e]));
     const sentences = new Map(synthesis.sections.map((s) => [s.uid, sentencesOf(texts[s.uid] ?? "")]));
@@ -1015,7 +1045,8 @@ export class ResearchEngine {
     });
     const review = this.reviewState(r.id);
     const patches = new Map<string, Patch[]>();
-    for (const edit of reply.edits) {
+    for (const raw of reply.edits) {
+      const edit = { ...raw, text: expandRanges(raw.text) };
       const own = sentences.get(edit.section);
       const list = patches.get(edit.section) ?? [];
       if (!own || edit.n < 0 || edit.n >= own.length || list.some((p) => p.n === edit.n)) continue;
@@ -1084,7 +1115,10 @@ export class ResearchEngine {
     const flags: ResearchFlag[] = [];
     const patches: Patch[] = [];
     const fixed = new Map<number, { text: string; note: string }>();
-    const flag = (kind: ResearchFlag["kind"], sentence: string, note: string) => flags.push({ kind, section: uid, text: withoutMarks(sentence).trim(), note });
+    // A correction may be two sentences; each is flagged as the text will hold it, so the counts match.
+    const flag = (kind: ResearchFlag["kind"], text: string, note: string) => {
+      for (const sentence of sentencesOf(text)) flags.push({ kind, section: uid, text: withoutMarks(sentence).trim(), note });
+    };
 
     const judge = async (batch: { n: number; text: string }[], strict: boolean) => {
       const used = new Set(batch.flatMap((s) => evidenceIds(s.text)));
@@ -1106,7 +1140,7 @@ export class ResearchEngine {
             evidence: this.evidenceInput(r, evidence.filter((e) => (strict ? listed : used).has(e.id)), (e) => used.has(e.id)),
           }),
           parse: (value, attempt) => {
-            const verdicts = new Map(checkShape.parse(value).sentences.map((v) => [v.n, v]));
+            const verdicts = new Map(checkShape.parse(value).sentences.map((v) => [v.n, { ...v, fix: expandRanges(v.fix) }]));
             const left = batch.filter((s) => evidenceIds(s.text).length && !verdicts.has(s.n));
             if (!attempt && left.length) throw new Error(`no verdict for sentences ${left.map((s) => s.n).join(", ")}`);
             return verdicts;

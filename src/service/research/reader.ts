@@ -21,17 +21,22 @@ const TEXT_VERSION = 1;
 export class PaperReader {
   constructor(private deps: { db: Library; texts: GenealogyStore; workerPath: string; fetcher?: FetchLike }) {}
 
-  /** A usable PDF of the paper. */
+  /** The paper's first usable PDF. */
   async pdf(workId: string): Promise<Attachment | null> {
+    for await (const a of this.pdfs(workId)) return a;
+    return null;
+  }
+
+  private async *pdfs(workId: string): AsyncGenerator<Attachment> {
     for (const a of this.deps.db.attachments(workId))
-      if (a.exists && existsSync(a.path))
+      if (a.exists && existsSync(a.path)) {
         try {
           await verifyPdf(a.path);
-          return a;
         } catch {
-          // Next attachment.
+          continue;
         }
-    return null;
+        yield a;
+      }
   }
 
   /** PMC ids of open-access full texts, for papers without a PDF. */
@@ -49,15 +54,15 @@ export class PaperReader {
   }
 
   async read(work: Work, pmcid: string | null, signal: AbortSignal): Promise<{ basis: ResearchBasis; passages: Passage[] }> {
-    const attachment = await this.pdf(work.id);
-    if (attachment) {
+    // A scan gives no text; another PDF of the same paper may.
+    for await (const attachment of this.pdfs(work.id)) {
       const lines = await extractPdfLines(attachment.path, this.deps.workerPath, signal, { timeoutMs: 180_000 });
       signal.throwIfAborted();
       const chunks = lines ? split(lines).chunks : [];
       if (chunks.length)
         return {
           basis: "pdf",
-          passages: chunks.map((c) => ({ id: `${work.id}:p${c.seq}`, workId: work.id, basis: "pdf", page: c.pageStart, pageEnd: c.pageEnd, section: c.section, text: c.text })),
+          passages: chunks.map((c) => ({ id: `${work.id}:p${c.seq}`, workId: work.id, basis: "pdf", attachmentId: attachment.id, page: c.pageStart, pageEnd: c.pageEnd, section: c.section, text: c.text })),
         };
     }
     if (pmcid) {

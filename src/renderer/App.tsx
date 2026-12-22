@@ -347,6 +347,8 @@ export function App() {
     [flash],
   );
   const refresh = useCallback(() => setRevision((r) => r + 1), []);
+  // A report belongs to its project, however the project was changed (created, deleted, restored).
+  useEffect(() => setResearch(null), [projectId]);
   const snapshotRefresh = useRef<ReturnType<typeof refreshQueue> | null>(null);
   shownReport.current = dialog === "settings" || !research || research.kind === "home" ? null : research.id;
   useEffect(

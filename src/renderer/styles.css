@@ -4457,6 +4457,7 @@ html[data-theme="dark"] { --caution: #e2b765; }
 .research-plan-edit fieldset { margin: 0 0 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
 .research-plan-edit input { flex: 1; min-width: 0; }
 .research-plan-edit textarea { width: 100%; margin-top: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+.research-plan-edit .research-counter { width: 100%; margin-top: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
 .research-requests li.waived { opacity: 0.6; }
 .research-requests .inline-actions { flex: none; }
 .research-papers tbody tr { cursor: default !important; }

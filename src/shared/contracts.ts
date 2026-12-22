@@ -407,7 +407,7 @@ export const schemas = {
   researchStart: z.object({ id, mode: z.enum(["continue", "update", "render"]).default("continue") }),
   researchCancel: z.object({ id }),
   /** The person's questions and searches; what was collected for the earlier ones is dropped. */
-  researchPlanSave: z.object({ id, questions: z.array(z.object({ id: z.string().max(20).optional(), question: z.string().trim().min(3).max(500), queries: z.array(z.string().trim().max(200)).max(6) })).min(1).max(15) }),
+  researchPlanSave: z.object({ id, questions: z.array(z.object({ id: z.string().max(20).optional(), question: z.string().trim().min(3).max(500), queries: z.array(z.string().trim().max(200)).max(6), counter: z.string().trim().max(200).default("") })).min(1).max(15) }),
   /** Do without a paper that has to be downloaded by hand, or ask for it again. */
   researchRequest: z.object({ id, key: z.string().min(1).max(300), waived: z.boolean() }),
   /** Changes one section as asked, checks its citations and makes the files again. */

@@ -89,6 +89,7 @@ export function reportMarkdown(view: ResearchView, files: { bib: string; csl: st
     `- 범위: ${escapeMarkdown(view.scopeName)}${coverage ? ` · 서고 PDF ${coverage.total.toLocaleString()}편 중 ${coverage.docs.toLocaleString()}편의 본문이 색인된 상태에서 검색${coverage.semantic ? "(검색어·의미)" : "(검색어만)"}` : ""}`,
     `- 깊이: ${DEPTHS[settings.depth].label} · 하위 질문 ${view.questions.length}개`,
     `- 근거: 문헌 ${new Set(evidence.map((e) => e.key)).size}편에서 원문 인용이 확인된 ${evidence.length}건, 그중 ${used.size}건 인용`,
+    ...(synthesis.considered && synthesis.considered < evidence.length ? [`- 근거가 많아 논문마다 고르게 고른 ${synthesis.considered}건으로 목차를 정함`] : []),
     `- 새 논문: ${settings.expand ? `OpenAlex 검색으로 ${added}편 추가` : "찾지 않음"}`,
     ...(review ? [`- 인용 대조: 인용이 있는 문장 ${review.cited}개 중 ${review.supported}개가 근거와 맞음을 AI가 확인`] : []),
     "- 이 리포트는 AI가 작성했습니다. 중요한 판단에는 부록 A의 원문을 직접 확인하세요.",
