@@ -41,6 +41,8 @@ interface MergeRecord {
   importItems: string[];
   chats: { threads: string[]; heads: { scope: string; thread_id: string }[]; movedHeads: string[]; legacy: { from: string; to: string }[] };
   shelf: { files: { id: string; work_id: string }[]; embeddings: Record<string, string | number>[] };
+  /** Deep report papers that named the removed work; absent in merges made before deep reports. */
+  research?: { research_id: string; key: string }[];
 }
 /** Tables the first format copied whole; kept so a merge made by an older version can still be undone. */
 const LEGACY_TABLES = [
@@ -141,6 +143,8 @@ export function mergeWorks(db: Library, keepId: string, removeId: string) {
     sql.prepare("DELETE FROM work_characters WHERE work_id=?").run(removeId);
     sql.prepare("INSERT OR IGNORE INTO evidence_rows SELECT project_id,?,data FROM evidence_rows WHERE work_id=?").run(keepId, removeId);
     sql.prepare("DELETE FROM evidence_rows WHERE work_id=?").run(removeId);
+    record.research = sql.prepare("SELECT research_id,key FROM research_papers WHERE work_id=?").all(removeId) as { research_id: string; key: string }[];
+    sql.prepare("UPDATE research_papers SET work_id=? WHERE work_id=?").run(keepId, removeId);
     for (const a of db.attachments(removeId)) {
       const updated: Attachment = { ...a, workId: keepId };
       db.saveAttachment(updated);
@@ -273,6 +277,7 @@ export function undoMerge(db: Library): boolean {
         for (const head of saved.chats.heads) sql.prepare("INSERT OR REPLACE INTO chat_heads VALUES(?,?)").run(head.scope, head.thread_id);
         for (const pref of saved.chats.legacy) sql.prepare("UPDATE OR IGNORE preferences SET key=? WHERE key=?").run(pref.from, pref.to);
         restoreShelf(db, [keepId, removeId], saved.shelf);
+        for (const paper of saved.research ?? []) sql.prepare("UPDATE research_papers SET work_id=? WHERE research_id=? AND key=?").run(removeId, paper.research_id, paper.key);
       } else if (Array.isArray(saved.works)) {
         for (const t of [...LEGACY_TABLES].reverse())
           sql.prepare(`DELETE FROM ${t}`).run();

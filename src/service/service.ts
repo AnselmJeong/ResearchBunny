@@ -10,6 +10,9 @@ import { GenealogyAI } from "./genealogy/llm";
 import { GenealogyEngine } from "./genealogy/engine";
 import { GenealogyStore } from "./genealogy/store";
 import { genealogyTools } from "./genealogy/tools";
+import { ResearchEngine } from "./research/engine";
+import { ResearchStore } from "./research/store";
+import { DEPTHS, defaultResearchSettings } from "../shared/research";
 import { defaultGenealogySettings, defaultRoutes } from "../shared/genealogy";
 import { DecisionClient } from "./screening/decision";
 import { Screener } from "./screening";
@@ -80,6 +83,7 @@ export class Service {
   answers: PassageAnswerer;
   sorter: ShelfSorter;
   genealogy: GenealogyEngine;
+  research: ResearchEngine;
   /** The Ollama Cloud decision model, for screening. */
   decision: DecisionClient;
   screener: Screener;
@@ -208,11 +212,7 @@ export class Service {
       db: this.db,
       screening: this.screener.store,
       evidence: this.evidenceTables,
-      indexed: (ids) => {
-        const docs = this.passageStore.docs();
-        const rows = this.db.db.prepare("SELECT work_id,hash FROM shelf_files WHERE hash IS NOT NULL AND status NOT IN ('missing','failed') AND work_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids)) as { work_id: string; hash: string }[];
-        return new Set(rows.filter((r) => docs.get(r.hash)?.status === "ok").map((r) => r.work_id));
-      },
+      indexed: (ids) => this.indexedWorks(ids),
       emit,
       // Built beside the PDF worker; see docs/connector.md.
       connector: join(dirname(workerPath), "researchbunny-connector"),
@@ -237,6 +237,28 @@ export class Service {
       busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || !!this.sorter.active,
       tools: genealogyTools,
     });
+    this.research = new ResearchEngine({
+      db: this.db,
+      store: new ResearchStore(this.db),
+      ai: new GenealogyAI(this.db, { codex: this.codex, claude: this.claude, ollama: this.ollama }, models),
+      oa: this.oa,
+      downloads: this.downloads,
+      texts: this.genealogy.store,
+      workerPath,
+      emit,
+      search: (query, options) => this.passageSearch.search(query, { ...options, revision: String(this.shelf.revision) }),
+      folderWorks: (folderId) => this.db.shelfScope(folderId),
+      indexed: (ids) => this.indexedWorks(ids),
+      shelfWritable: () => this.shelfWritable().then(() => true, () => false),
+      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || !!this.sorter.active,
+      tools: genealogyTools,
+    });
+  }
+  /** Which of the papers have searchable passages of their PDF. */
+  private indexedWorks(ids: string[]): Set<string> {
+    const docs = this.passageStore.docs();
+    const rows = this.db.db.prepare("SELECT work_id,hash FROM shelf_files WHERE hash IS NOT NULL AND status NOT IN ('missing','failed') AND work_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids)) as { work_id: string; hash: string }[];
+    return new Set(rows.filter((r) => docs.get(r.hash)?.status === "ok").map((r) => r.work_id));
   }
   /**
    * Permanent deletion drops only what this project keeps about the papers.
@@ -284,6 +306,9 @@ export class Service {
       .slice(0, limit)
       .map(([workId, v]) => ({ workId, score: v.score, folder: v.folder, folderId: memberships.get(workId)?.folderId || "", lexicalRank: null, semanticRank: null }));
   }
+  private researchReady() {
+    if (!this.settings().aiEnabled) throw new AppError("AI_DISABLED", "설정에서 AI 연결을 켜야 리서치 리포트를 만들 수 있습니다.");
+  }
   /** A throwaway run carries the AI call limits; nothing is saved for it. */
   private seedQueries(projectId: string, question: string) {
     const run: Run = {
@@ -316,7 +341,7 @@ export class Service {
     this.downloadsSyncing.unref?.();
   }
   busy() {
-    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || !!this.sorter.active || this.genealogy.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0;
+    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || !!this.sorter.active || this.genealogy.active.size > 0 || this.research.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0;
   }
   settings(): Settings {
     const saved = this.db.pref<Partial<AIConfig>>("ai");
@@ -366,6 +391,7 @@ export class Service {
           settings: this.settings(),
           shelf: this.shelf.summary(projectId),
           genealogies: this.genealogy.store.list(projectId),
+          researches: this.research.store.list(projectId),
           screening: this.screener.snapshot(projectId),
           ui: settledUi(this.db, projectId),
         };
@@ -736,6 +762,36 @@ export class Service {
       case "genealogyOutputPath": { const p = schemas.genealogyOpenOutput.parse(args); return this.genealogy.output(p.id, p.kind); }
       case "genealogyDelete": return this.genealogy.remove(schemas.genealogyDelete.parse(args).id);
       case "genealogyWorkspace": return this.genealogy.store.get(schemas.genealogyReveal.parse(args).id).workspace;
+      case "researchCreate": {
+        const p = schemas.researchCreate.parse(args);
+        this.db.project(p.projectId);
+        const base = defaultResearchSettings(this.settings(), p.settings.question);
+        const settings = { ...base, maxNew: DEPTHS[p.settings.depth ?? base.depth].maxNew, ...p.settings };
+        if (p.start) {
+          this.researchReady();
+          if (this.research.active.size) throw new AppError("BUSY", "진행 중인 리서치가 끝나거나 멈춘 뒤 시작하세요.");
+        }
+        const created = this.research.create(p.projectId, settings);
+        return p.start ? this.research.start(created.id, "continue") : created;
+      }
+      case "researchView": return this.research.view(schemas.researchView.parse(args).id);
+      case "researchUpdate": { const p = schemas.researchUpdate.parse(args); return this.research.update(p.id, p); }
+      case "researchStart": {
+        const p = schemas.researchStart.parse(args);
+        if (p.mode !== "render") this.researchReady();
+        return this.research.start(p.id, p.mode);
+      }
+      case "researchCancel": return this.research.cancel(schemas.researchCancel.parse(args).id);
+      case "researchPlanSave": { const p = schemas.researchPlanSave.parse(args); return this.research.savePlan(p.id, p.questions); }
+      case "researchRequest": { const p = schemas.researchRequest.parse(args); return this.research.waive(p.id, p.key, p.waived); }
+      case "researchRewrite": {
+        const p = schemas.researchRewrite.parse(args);
+        this.researchReady();
+        return this.research.rewrite(p.id, p.uid, p.request);
+      }
+      case "researchOutputPath": { const p = schemas.researchOpenOutput.parse(args); return this.research.output(p.id, p.kind); }
+      case "researchWorkspace": return this.research.workspace(schemas.researchReveal.parse(args).id);
+      case "researchDelete": return this.research.remove(schemas.researchDelete.parse(args).id);
       case "claudeStatus": return this.claude.status();
       case "claudeModels":
       case "claudeLogin":
@@ -1000,6 +1056,7 @@ export class Service {
         this.codex.close();
         this.claude.close();
         this.genealogy.close();
+        this.research.close();
         for (const control of [
           ...this.discovery.active.values(),
           ...this.pdf.active.values(),

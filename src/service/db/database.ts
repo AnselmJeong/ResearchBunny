@@ -133,6 +133,11 @@ export class Library {
       CREATE TABLE IF NOT EXISTS evidence_tables(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS evidence_rows(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,data TEXT NOT NULL,PRIMARY KEY(project_id,work_id));
       CREATE INDEX IF NOT EXISTS idx_evidence_rows_work ON evidence_rows(work_id);
+      -- Deep reports. A paper keeps its citation key when its record is merged or deleted, so written text still resolves.
+      CREATE TABLE IF NOT EXISTS researches(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS research_papers(research_id TEXT NOT NULL REFERENCES researches(id) ON DELETE CASCADE,key TEXT NOT NULL,work_id TEXT REFERENCES works(id) ON DELETE SET NULL,data TEXT NOT NULL,PRIMARY KEY(research_id,key));
+      CREATE INDEX IF NOT EXISTS idx_research_papers_work ON research_papers(work_id);
+      CREATE TABLE IF NOT EXISTS research_state(research_id TEXT NOT NULL REFERENCES researches(id) ON DELETE CASCADE,key TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(research_id,key));
       -- A project's ScholarPen folder, by its name under the shared root; one project per folder.
       CREATE TABLE IF NOT EXISTS project_links(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,folder TEXT NOT NULL UNIQUE);
       PRAGMA user_version=3;

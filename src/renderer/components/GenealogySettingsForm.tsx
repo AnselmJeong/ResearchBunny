@@ -7,6 +7,7 @@ import {
   type GenealogySettings,
   type GenealogyStage,
   type ModelRoute,
+  type ModelRoutes,
 } from "../../shared/genealogy";
 import { CLAUDE_MODELS } from "../../shared/claude";
 import type { Settings } from "../../shared/types";
@@ -82,6 +83,13 @@ function RouteField({ stage, value, onChange, app }: { stage: (typeof STAGES)[nu
   );
 }
 
+/** A connection and model for each kind of call; `stages` renames them for the report at hand. */
+export function RouteFields({ routes, onChange, app, stages }: { routes: ModelRoutes; onChange: (routes: ModelRoutes) => void; app: AppModels; stages?: Record<GenealogyStage, [label: string, help: string]> }) {
+  return STAGES.map((stage) => (
+    <RouteField key={stage.key} stage={stages ? { key: stage.key, label: stages[stage.key][0], help: stages[stage.key][1] } : stage} app={app} value={routes[stage.key]} onChange={(route) => onChange({ ...routes, [stage.key]: route })} />
+  ));
+}
+
 /** The settings of one genealogy report, used when creating it and in its settings tab. */
 export function GenealogySettingsForm({
   value,
@@ -112,9 +120,7 @@ export function GenealogySettingsForm({
       </label>
       <h3>AI 연결</h3>
       <p className="subtle">단계마다 연결과 모델을 고릅니다. 모델을 고르지 않으면(설정에 따름) 설정 → AI 연결에서 그 연결에 정한 모델을 쓰고, 그 설정을 바꾸면 따라 바뀝니다. 계보 리포트는 구독 연결과 Ollama만 쓰며 유료 API로 넘어가지 않습니다.</p>
-      {STAGES.map((stage) => (
-        <RouteField key={stage.key} stage={stage} app={app} value={value.routes[stage.key]} onChange={(route) => set("routes", { ...value.routes, [stage.key]: route })} />
-      ))}
+      <RouteFields routes={value.routes} onChange={(routes) => set("routes", routes)} app={app} />
       <h3>새 논문 자동 반영</h3>
       <label className="field">
         방식

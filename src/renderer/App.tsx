@@ -25,7 +25,6 @@ import {
   FolderInput,
   FolderMinus,
   FolderOutput,
-  Table2,
   Inbox,
   List,
   LoaderCircle,
@@ -51,7 +50,7 @@ import {
   AlertCircle,
   LibraryBig,
   WifiOff,
-  GitBranch,
+  ScrollText,
   Globe,
 } from "lucide-react";
 import type {
@@ -106,12 +105,12 @@ import { ShelfSortDialog } from "./components/ShelfSortDialog";
 import { ShelfFileDialog } from "./components/ShelfFileDialog";
 import { Settings } from "./components/Settings";
 import { GenealogyWorkspace } from "./components/GenealogyWorkspace";
-import { GenealogyDialog } from "./components/GenealogyDialog";
+import { ResearchHome, type ResearchPage } from "./components/ResearchPanel";
+import { ResearchWorkspace } from "./components/ResearchWorkspace";
 import { PassageResults } from "./components/PassageResults";
 import { PassageAnswerView } from "./components/PassageAnswer";
 import { ScreeningBar } from "./components/ScreeningBar";
 import { ScreeningDialog } from "./components/ScreeningDialog";
-import { EvidenceTable } from "./components/EvidenceTable";
 import { CHARACTER_TYPES, RECOMMENDATION_NAMES, screenExplanation, type ScreeningTarget } from "../shared/screening";
 import {
   ImportDialog,
@@ -168,9 +167,7 @@ type Dialog =
   | "deleteTrash"
   | "shelfSort"
   | "shelfFile"
-  | "genealogy"
   | "screening"
-  | "evidence"
   | null;
 function Bunny({ size = 27 }: { size?: number }) {
   return (
@@ -189,7 +186,8 @@ export function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null),
     [projectId, setProjectId] = useState(""),
     [scope, setScope] = useState<Scope>("archive"),
-    [genealogyId, setGenealogyId] = useState<string | null>(null),
+    /** The research panel over the lists: its home, a deep report or a genealogy report. */
+    [research, setResearch] = useState<ResearchPage | null>(null),
     [scopeId, setScopeId] = useState("");
   const [query, setQuery] = useState(""),
     [localQuery, setLocalQuery] = useState(""),
@@ -258,8 +256,8 @@ export function App() {
     searchInput = useRef<HTMLInputElement>(null),
     discoveryStarting = useRef(false),
     toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
-    // The genealogy workspace on screen, which shows its own completion.
-    shownGenealogy = useRef<string | null>(null);
+    // The report on screen, which shows its own completion.
+    shownReport = useRef<string | null>(null);
   // The inspector follows its list; see anchorInspector.
   const inspectorAnchor = useRef<InspectorAnchor>({ id: null, listed: false, key: "" });
   const shownFilters = useRef({ view: "", filters: "" });
@@ -350,18 +348,18 @@ export function App() {
   );
   const refresh = useCallback(() => setRevision((r) => r + 1), []);
   const snapshotRefresh = useRef<ReturnType<typeof refreshQueue> | null>(null);
-  shownGenealogy.current = dialog === "settings" ? null : genealogyId;
+  shownReport.current = dialog === "settings" || !research || research.kind === "home" ? null : research.id;
   useEffect(
     () =>
       window.bunny.onEvent((event) => {
         // Passage indexing and answers report progress often; only their own panels listen.
         if (event.type === "chat" || event.type === "passages" || event.type === "answer") return;
         if (event.type === "attention") { flash(event.message); return; }
-        if (event.type === "genealogy" && event.finished && shownGenealogy.current !== event.id) flash(`${event.finished.title} · ${event.finished.body}`);
+        if ((event.type === "genealogy" || event.type === "research") && event.finished && shownReport.current !== event.id) flash(`${event.finished.title} · ${event.finished.body}`);
         if (event.type === "service-error")
           flash(event.message || "자료 서비스 오류", true);
         // Source probes and shelf indexing progress change status, not the list or graph.
-        if (event.type === "progress" || event.type === "shelf" || event.type === "genealogy") snapshotRefresh.current?.request();
+        if (event.type === "progress" || event.type === "shelf" || event.type === "genealogy" || event.type === "research") snapshotRefresh.current?.request();
         else refresh();
       }),
     [refresh, flash],
@@ -637,7 +635,7 @@ export function App() {
   ) => {
     readerRequest.current++;
     setReaderVisible(false);
-    setGenealogyId(null);
+    setResearch(null);
     setDialog((current) => (current === "settings" ? null : current));
     const key = viewKey({ scope: next, scopeId: id });
     if (key === viewKey(viewRef.current)) return;
@@ -658,10 +656,33 @@ export function App() {
       });
     applyNavigation(visitView(navigationRef.current, viewRef.current, target));
   };
+  /** The panel's home: about the shelf, or about the list on screen when opened from it. */
+  const researchHome = (fromList = false): ResearchPage => ({
+    kind: "home",
+    tab: "reports",
+    scope:
+      !snapshot?.shelf.configured && !fromList ? { kind: "archive" }
+      : !fromList ? { kind: "shelf" }
+      : scope === "collection" ? { kind: "collection", collectionId: scopeId }
+      : scope === "shelf" && snapshot?.shelf.folders.some((f) => f.id === scopeId) ? { kind: "folder", folderId: scopeId }
+      : scope === "archive" || !snapshot?.shelf.configured ? { kind: "archive" }
+      : { kind: "shelf" },
+  });
+  const openResearch = (fromList: boolean) => {
+    readerRequest.current++;
+    setReaderVisible(false);
+    setDialog((current) => (current === "settings" ? null : current));
+    setResearch(researchHome(fromList));
+  };
   const travel = (delta: number) => {
     if (readerActive) { setReaderVisible(false); return; }
     if (dialog === "settings") {
       setDialog(null);
+      return;
+    }
+    if (research) {
+      // Back from a report to the panel's home, and from there to the list it was opened over.
+      if (delta < 0) setResearch(research.kind === "home" ? null : researchHome());
       return;
     }
     applyNavigation(moveHistory(navigationRef.current, viewRef.current, delta));
@@ -974,7 +995,7 @@ export function App() {
       if (editable || dialog) return;
       if (readerActive) return;
       // A report covers the list; its remembered selection must not be archived or exported from there.
-      if (genealogyId) return;
+      if (research) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "a") {
         e.preventDefault();
         setSelected(list.works.map((w) => w.id));
@@ -995,9 +1016,12 @@ export function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [selected, list, dialog, projectId, scope, snapshot, readerActive, genealogyId]);
-  const genealogy = genealogyId ? snapshot?.genealogies.find((g) => g.id === genealogyId) : undefined;
-  const title = genealogy ? genealogy.title :
+  }, [selected, list, dialog, projectId, scope, snapshot, readerActive, research]);
+  const researchTitle = !research ? "" : research.kind === "home" ? "리서치"
+    : (research.kind === "report" ? snapshot?.researches : snapshot?.genealogies)?.find((r) => r.id === research.id)?.title ?? "리서치";
+  const researchJobs = snapshot ? [...snapshot.researches, ...snapshot.genealogies].filter((r) => r.job?.status === "running").length : 0;
+  const researchRequests = snapshot?.researches.reduce((n, r) => n + r.requests, 0) ?? 0;
+  const title =
     scope === "run"
       ? currentRun
         ? runLabel(currentRun)
@@ -1020,6 +1044,8 @@ export function App() {
             excluded: "제외 문헌",
           }[scope as string] || "문헌";
   const fullPage = dialog === "settings";
+  /** Settings or the research panel is on screen instead of the list. */
+  const covered = fullPage || !!research;
   const pinnedIds = new Set([...(list.context || []), ...(list.shelf || [])].map((w) => w.id));
   const hiddenSelected = selected.filter(
     (id) => !listedIds.has(id) && !pinnedIds.has(id),
@@ -1059,7 +1085,7 @@ export function App() {
         <ProjectSwitcher projects={snapshot.projects} projectId={projectId}
           onSelect={async id => {
             await persistNavigation();
-            setGenealogyId(null);
+            setResearch(null);
             setProjectId(id);
           }}
           onCreate={async (name, question) => {
@@ -1075,15 +1101,24 @@ export function App() {
           }} />
         <nav>
           <button
-            className={!fullPage && scope === "run" ? "active" : ""}
+            className={!covered && scope === "run" ? "active" : ""}
             onClick={() => navigate("run")}
           >
             <Compass size={17} />
             문헌 탐색
           </button>
+          <button
+            className={!fullPage && research ? "active" : ""}
+            data-help={`질문에 답하는 딥 리포트, 계보 리포트, 근거 표를 만들고 엽니다.${researchRequests ? ` 직접 받아야 할 논문이 ${researchRequests}편 있습니다.` : ""}`}
+            onClick={() => openResearch(false)}
+          >
+            {researchJobs ? <LoaderCircle size={17} className="spin" /> : <ScrollText size={17} />}
+            리서치
+            <span className="nav-count">{snapshot.researches.length + snapshot.genealogies.length || ""}</span>
+          </button>
           <ShelfTree
             shelf={snapshot.shelf}
-            scope={fullPage ? "" : scope}
+            scope={covered ? "" : scope}
             scopeId={scopeId}
             navigate={navigate}
             onSetup={() => {
@@ -1096,7 +1131,7 @@ export function App() {
             key={projectId}
             classification={snapshot.classification}
             count={snapshot.counts.archive || 0}
-            scope={fullPage ? "" : scope}
+            scope={covered ? "" : scope}
             scopeId={scopeId}
             navigate={navigate}
           />
@@ -1109,7 +1144,7 @@ export function App() {
           ).map(({ key, label, icon: Icon }) => (
             <button
               key={key}
-              className={!fullPage && scope === key ? "active" : ""}
+              className={!covered && scope === key ? "active" : ""}
               data-help={
                 {
                   pending: "이번 탐색에서 검토할 임시 문헌입니다. 새 검색을 시작하면 비워집니다.",
@@ -1143,7 +1178,7 @@ export function App() {
               <button
                 key={c.id}
                 className={
-                  !fullPage && scope === "collection" && scopeId === c.id
+                  !covered && scope === "collection" && scopeId === c.id
                     ? "active"
                     : ""
                 }
@@ -1158,27 +1193,6 @@ export function App() {
           ) : null}
           </div>
           </details>
-          {snapshot.genealogies.length > 0 && (
-            <>
-              <div className="nav-label">계보 리포트</div>
-              {snapshot.genealogies.map((g) => (
-                <button
-                  key={g.id}
-                  className={!fullPage && genealogyId === g.id ? "active" : ""}
-                  data-help="컬렉션에서 만든 계보 리포트의 문헌, 목차, 원고를 봅니다."
-                  onClick={() => {
-                    setReaderVisible(false);
-                    setDialog((current) => (current === "settings" ? null : current));
-                    setGenealogyId(g.id);
-                  }}
-                >
-                  {g.job?.status === "running" ? <LoaderCircle size={16} className="spin" /> : <GitBranch size={16} />}
-                  <span className="ellipsis">{g.title}</span>
-                  <span className="nav-count">{g.papers}</span>
-                </button>
-              ))}
-            </>
-          )}
         </nav>
         <div className="sidebar-bottom">
           <button onClick={() => setDialog("import")}>
@@ -1217,7 +1231,7 @@ export function App() {
             <button
               aria-label="이전 단계"
               data-help="이전 화면의 선택 문헌과 필터를 복원합니다. 저장한 자료는 바뀌지 않습니다."
-              disabled={(!readerActive && !fullPage && navigation.index === 0) || busy}
+              disabled={(!readerActive && !covered && navigation.index === 0) || busy}
               onClick={() => travel(-1)}
             >
               <ArrowLeft size={17} />
@@ -1226,7 +1240,7 @@ export function App() {
               aria-label="다음 단계"
               data-help="뒤로 이동하기 전의 화면으로 다시 갑니다."
               disabled={
-                fullPage ||
+                covered ||
                 navigation.index >= navigation.keys.length - 1 ||
                 busy
               }
@@ -1238,9 +1252,9 @@ export function App() {
           <div className="breadcrumb">
             <span className="breadcrumb-project" title={currentProject?.name}>{currentProject?.name}</span>
             <ChevronRight size={13} />
-            <strong>{dialog === "settings" ? "설정" : title}</strong>
+            <strong>{dialog === "settings" ? "설정" : research ? researchTitle : title}</strong>
           </div>
-          <div className="topbar-actions" hidden={fullPage}>
+          <div className="topbar-actions" hidden={fullPage || (!!research && !readerActive)}>
             {scope !== "run" && (
               <button onClick={() => setDialog("import")}>
                 <Upload size={15} />
@@ -1305,7 +1319,7 @@ export function App() {
               await persistNavigation();
               setSnapshot((current) => current && ({ ...current, projects: [project, ...current.projects.filter((p) => p.id !== project.id)] }));
               setDialog(null);
-              setGenealogyId(null);
+              setResearch(null);
               setProjectId(project.id);
               flash(withoutPdf ? `${summary} · PDF 없는 ${withoutPdf}편은 아카이브의 ‘PDF 원문 찾기’로 확보할 수 있습니다.` : summary);
             }}
@@ -1330,19 +1344,51 @@ export function App() {
             }}
           />
         )}
-        {!fullPage && genealogyId && (
+        {!fullPage && research?.kind === "home" && (
+          <div className="research-page" hidden={!!readerActive}>
+            <ResearchHome
+              key={projectId}
+              page={research}
+              snapshot={snapshot}
+              projectId={projectId}
+              question={currentProject?.question || snapshot.seeds?.question || ""}
+              onPage={setResearch}
+              onSettings={() => setDialog("settings")}
+              onChanged={refresh}
+              onRead={(workId, attachmentId, page) => void openArticle(workId, attachmentId, page).catch(onError)}
+              onError={onError}
+            />
+          </div>
+        )}
+        {!fullPage && research?.kind === "report" && (
+          <ResearchWorkspace
+            key={research.id}
+            id={research.id}
+            hidden={!!readerActive}
+            snapshot={snapshot}
+            onBack={() => setResearch(researchHome())}
+            onRead={(workId, attachmentId, page) => void openArticle(workId, attachmentId, page).catch(onError)}
+            onDeleted={() => {
+              setResearch(researchHome());
+              refresh();
+            }}
+            onError={onError}
+          />
+        )}
+        {!fullPage && research?.kind === "genealogy" && (
           <GenealogyWorkspace
-            key={genealogyId}
-            id={genealogyId}
+            key={research.id}
+            id={research.id}
             app={snapshot.settings}
             onError={onError}
+            onBack={() => setResearch(researchHome())}
             onDeleted={() => {
-              setGenealogyId(null);
+              setResearch(researchHome());
               refresh();
             }}
           />
         )}
-        {!fullPage && !genealogyId && (
+        {!fullPage && (!research || readerActive) && (
           <>
             <div className="seed-strip" hidden={!seeds.length}>
               <div>
@@ -1369,7 +1415,7 @@ export function App() {
             </div>
             <div className="article-modebar" aria-label="탐색과 원문 전환">
               <div className="article-mode-switch">
-                <button aria-pressed={!readerActive} onClick={() => setReaderVisible(false)}><List size={15} />탐색</button>
+                <button aria-pressed={!readerActive} onClick={() => setReaderVisible(false)}>{research ? <><ScrollText size={15} />리서치로</> : <><List size={15} />탐색</>}</button>
                 <button aria-pressed={!!readerActive} disabled={!inspected?.attachmentCount} onClick={() => {
                   if (reader?.projectId === projectId && reader.work.id === inspectorId) setReaderVisible(true);
                   else if (inspectorId) void openArticle(inspectorId).catch(onError);
@@ -1401,23 +1447,9 @@ export function App() {
                     </h1>
                   </div>
                   <div className="workspace-actions">
-                  {scope === "collection" && (
-                    <button
-                      className="secondary"
-                      data-help="이 컬렉션의 문헌으로 연구 질문의 계보 리포트를 만들거나 엽니다."
-                      onClick={() => {
-                        const existing = snapshot.genealogies.find((g) => g.collectionId === scopeId);
-                        if (existing) setGenealogyId(existing.id);
-                        else setDialog("genealogy");
-                      }}
-                    >
-                      <GitBranch size={15} />
-                      계보 리포트
-                    </button>
-                  )}
-                  {(scope === "archive" || scope === "collection") && <button className="secondary" onClick={() => setDialog("evidence")} disabled={!snapshot.counts.archive}
-                    data-help="논문마다 설계·표본·결과처럼 정한 열을 본문 구절에서 찾아 원문 인용·쪽과 함께 표로 정리합니다.">
-                    <Table2 size={15} /> 근거 표
+                  {(scope === "archive" || scope === "collection" || (scope === "shelf" && snapshot.shelf.folders.some((f) => f.id === scopeId))) && <button className="secondary" onClick={() => openResearch(true)}
+                    data-help="이 목록의 문헌으로 질문에 답하는 딥 리포트, 계보 리포트, 근거 표를 만듭니다.">
+                    <ScrollText size={15} /> 리서치
                   </button>}
                   {(archiveScope || scope === "collection") && <button className="secondary" onClick={() => setDialog("download")} disabled={!snapshot.counts.archive}>
                     <Download size={15} /> PDF 원문 찾기
@@ -2767,18 +2799,6 @@ export function App() {
           onDone={flash}
         />
       )}
-      {dialog === "evidence" && (scope === "archive" || scope === "collection") && (
-        <EvidenceTable
-          key={`${projectId}:${scope}:${scopeId}`}
-          projectId={projectId}
-          target={scope === "collection" ? { kind: "collection", collectionId: scopeId } : { kind: "archive" }}
-          title={title}
-          purpose={snapshot.screening.profile.purpose}
-          onClose={() => setDialog(null)}
-          onOpen={(workId, attachmentId, page) => void openArticle(workId, attachmentId, page).catch(onError)}
-          onError={onError}
-        />
-      )}
       {dialog === "screening" && (
         <ScreeningDialog
           key={projectId}
@@ -2787,22 +2807,6 @@ export function App() {
           onClose={() => setDialog(null)}
           onSaved={(state) => setSnapshot((current) => current && ({ ...current, screening: state }))}
           onError={onError}
-        />
-      )}
-      {dialog === "genealogy" && scope === "collection" && snapshot.collections.some((c) => c.id === scopeId) && (
-        <GenealogyDialog
-          projectId={projectId}
-          collection={snapshot.collections.find((c) => c.id === scopeId)!}
-          settings={snapshot.settings}
-          question={currentProject?.question || snapshot.seeds?.question || ""}
-          onClose={() => setDialog(null)}
-          onError={onError}
-          onCreated={(created) => {
-            setDialog(null);
-            refresh();
-            setGenealogyId(created.id);
-            flash("계보 리포트를 만들었습니다. 시작을 누르면 자료 준비부터 진행합니다.");
-          }}
         />
       )}
       {dialog === "collection" && (

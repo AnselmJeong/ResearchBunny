@@ -35,7 +35,7 @@ let window: BrowserWindow | null = null;
 const emit = (event: AppEvent) => {
   if (event.type === "attention") attention(event.message, event.pid);
   // A report runs for hours; say so when it is done, even with the app in the background.
-  if (event.type === "genealogy" && event.finished) Utils.showNotification({ title: event.finished.title, body: event.finished.body });
+  if ((event.type === "genealogy" || event.type === "research") && event.finished) Utils.showNotification({ title: event.finished.title, body: event.finished.body });
   if (window) hostRpc.send.event(event);
 };
 /** The app's Chrome needs the person: hand it focus if ResearchBunny is in front, else say so in a notification. */
@@ -117,6 +117,16 @@ async function command(name: Command, input: any): Promise<any> {
     case "genealogyReveal": {
       const path = await rpc<string>("genealogyWorkspace", args);
       if (!Utils.openPath(path)) throw new AppError("OPEN_FILE", "작업 폴더를 열지 못했습니다. 아직 만들어지지 않았다면 자료 준비를 먼저 실행하세요.");
+      return;
+    }
+    case "researchOpenOutput": {
+      const path = await rpc<string>("researchOutputPath", args);
+      if (!Utils.openPath(path)) Utils.showItemInFolder(path);
+      return;
+    }
+    case "researchReveal": {
+      const path = await rpc<string>("researchWorkspace", args);
+      if (!Utils.openPath(path)) throw new AppError("OPEN_FILE", "작업 폴더가 아직 없습니다. 리포트를 완성하면 만들어집니다.");
       return;
     }
     case "chooseBib": {
