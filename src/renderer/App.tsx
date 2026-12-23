@@ -23,6 +23,7 @@ import {
   FileText,
   Folder,
   FolderInput,
+  FolderSync,
   FolderMinus,
   FolderOutput,
   Inbox,
@@ -103,6 +104,7 @@ import { ImportResults } from "./components/ImportResults";
 import { DownloadDialog } from "./components/DownloadDialog";
 import { ShelfSortDialog } from "./components/ShelfSortDialog";
 import { ShelfFileDialog } from "./components/ShelfFileDialog";
+import { ShelfReclassDialog } from "./components/ShelfReclassDialog";
 import { Settings } from "./components/Settings";
 import { GenealogyWorkspace } from "./components/GenealogyWorkspace";
 import { ResearchHome, type ResearchPage } from "./components/ResearchPanel";
@@ -167,6 +169,7 @@ type Dialog =
   | "deleteTrash"
   | "shelfSort"
   | "shelfFile"
+  | "shelfReclass"
   | "screening"
   | null;
 function Bunny({ size = 27 }: { size?: number }) {
@@ -213,6 +216,7 @@ export function App() {
     [selected, setSelected] = useState<string[]>([]),
     /** The 미분류 papers 폴더로 보내기 is filing. */
     [filing, setFiling] = useState<string[]>([]),
+    [reclassing, setReclassing] = useState<string | null>(null),
     [inspectorId, setInspectorId] = useState<string | null>(null),
     [inspected, setInspected] = useState<WorkView | null>(null),
     [inspectorOpen, setInspectorOpen] = useState(true);
@@ -577,6 +581,13 @@ export function App() {
     : null;
   const screeningLabel = scope === "run" ? "후보" : scope === "archive" ? "아카이브" : scope === "collection" ? "컬렉션" : "이 목록";
   const uncategorizedScope = scope === "shelf" && !!snapshot?.shelf.uncategorized && scopeId === snapshot.shelf.uncategorized.id;
+  /** The folder on screen when it holds papers rather than other folders: a leaf 재분류 can fill. */
+  const shelfLeaf = scope === "shelf" ? snapshot?.shelf.folders.find((f) => f.id === scopeId && !snapshot.shelf.folders.some((kid) => kid.parentId === f.id)) : undefined;
+  const newLeaf = scope === "shelf" ? snapshot?.shelf.newFolders?.find((f) => f.id === scopeId) : undefined;
+  const openReclass = (path: string | null) => {
+    setReclassing(path);
+    setDialog("shelfReclass");
+  };
   const fileInto = (ids: string[]) => {
     setFiling(ids);
     setDialog("shelfFile");
@@ -1123,6 +1134,7 @@ export function App() {
             scope={covered ? "" : scope}
             scopeId={scopeId}
             navigate={navigate}
+            onRegister={openReclass}
             onSetup={() => {
               setDialog("settings");
               requestAnimationFrame(() => document.getElementById("settings-shelf")?.scrollIntoView());
@@ -1472,6 +1484,11 @@ export function App() {
                     data-help="비슷한 서고 논문의 폴더(로컬 임베딩)와 AI 판정으로 수신함 PDF가 갈 폴더를 제안합니다. 미분류 목록에서 열면 미분류 PDF도 다시 판정합니다. 확인하고 승인한 PDF만 옮깁니다."
                     onClick={() => setDialog("shelfSort")}>
                     <FolderInput size={15} /> 수신함 정리
+                  </button>}
+                  {scope === "shelf" && (shelfLeaf || shelfScopeAll) && <button className="secondary" disabled={!snapshot.shelf.online}
+                    data-help="폴더의 분류 규칙을 정하고, 다른 폴더에 있는 논문 가운데 그 규칙에 맞는 것을 찾아 옮깁니다. 규칙과 파일은 승인한 뒤에만 바뀌고 한 번에 되돌릴 수 있습니다."
+                    onClick={() => openReclass(newLeaf?.path ?? shelfLeaf?.relPath.normalize("NFC") ?? null)}>
+                    <FolderSync size={15} /> {newLeaf ? "새 분류로 등록" : "재분류"}
                   </button>}
                   {scope === "shelf" && <button className="secondary" disabled={!snapshot.shelf.online || ["paused", "scanning"].includes(snapshot.shelf.job.state)}
                     data-help="서고 폴더를 지금 다시 읽어, Finder에서 지우거나 옮긴 PDF를 바로 반영합니다. 지운 PDF는 서지·임베딩 기록과 함께 색인에서 빼고, 프로젝트 논문의 PDF 연결은 같은 논문의 다른 서고 PDF로 옮깁니다. 서고 파일은 건드리지 않습니다."
@@ -2743,6 +2760,8 @@ export function App() {
       )}
       {dialog === "shelfSort" && <ShelfSortDialog aiEnabled={snapshot.settings.aiEnabled}
         uncategorized={scope === "shelf" && scopeId === snapshot.shelf.uncategorized?.id}
+        onClose={() => setDialog(null)} onError={onError} onSettings={() => setDialog("settings")} />}
+      {dialog === "shelfReclass" && <ShelfReclassDialog aiEnabled={snapshot.settings.aiEnabled} folder={reclassing}
         onClose={() => setDialog(null)} onError={onError} onSettings={() => setDialog("settings")} />}
       {dialog === "shelfFile" && <ShelfFileDialog aiEnabled={snapshot.settings.aiEnabled}
         papers={filing.map((id) => ({ id, title: list.works.find((w) => w.id === id)?.title }))}

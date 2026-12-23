@@ -16,10 +16,12 @@ import {
   isUncategorizedFolder,
   leafNameProblem,
   leafPath,
+  sameRules,
   shelfNameKey,
   titleKey,
   withoutCopyNumber,
   type ShelfFileInfo,
+  type ShelfLeafEdit,
   type ShelfLeafList,
   type ShelfNewLeaf,
   type ShelfSortItem,
@@ -89,7 +91,7 @@ const taxonomySchema = z.object({
     })),
   })),
 });
-interface Leaf extends ShelfSortLeaf {
+export interface Leaf extends ShelfSortLeaf {
   incl: string[];
   excl: string[];
 }
@@ -103,22 +105,51 @@ export interface Taxonomy {
 type Row = FileRow & { folder: string };
 /** A checked new leaf: its taxonomy path, its folder on disk, and whether that folder is already there. */
 type PlannedLeaf = ShelfNewLeaf & { path: string; dir: string; exists: boolean };
+/** One file a call moved, enough to put it back. */
+export interface MovedFile {
+  fileId: string;
+  from: string;
+  to: string;
+  size: number;
+}
+/** What a call did to `_system/taxonomy.json`. */
+export interface TaxonomyChange {
+  before: string;
+  after: string;
+}
+interface MoveOptions {
+  /** Whether this file may leave the folder it is in. */
+  from: (folder: string, fileId: string) => boolean;
+  outside: string;
+  changed: string;
+  /** `_uncategorized` and `_duplicated` are destinations too. */
+  special: boolean;
+  create: ShelfNewLeaf[];
+  /** New rules for existing leaves, written with the created ones. */
+  edits?: ShelfLeafEdit[];
+  /** Refuse a file whose name (copy number aside) the folder already has, instead of adding " (2)". */
+  refuseCopies?: boolean;
+  /** Destinations are the folders files came from, not leaves: undoing. They must still be on disk. */
+  back?: boolean;
+  /** Heading of the day's log block; "run" by default, as intake.py writes. */
+  heading?: string;
+}
 
 /** One path segment that stays inside the root: no separators, dot-names or `_` system folders. */
 const safeSegment = (name: string) => !!name && name === name.trim() && !/[/\\\0]/.test(name) && !name.startsWith(".") && !name.startsWith("_");
-const parseInfo = (row: Pick<FileRow, "info">): ShelfFileInfo => JSON.parse(row.info || "{}");
+export const parseInfo = (row: Pick<FileRow, "info">): ShelfFileInfo => JSON.parse(row.info || "{}");
 const round = (n: number) => Math.round(n * 1000) / 1000;
 const sameSize = (a: number, b: number) => Math.abs(a - b) <= SIZE_TOLERANCE * Math.max(a, b);
 const isDir = (path: string) => stat(path).then((s) => s.isDirectory(), () => false);
 const exists = (path: string) => lstat(path).then(() => true, () => false);
 const patch = (item: ShelfSortItem, value: Partial<ShelfSortItem>) => Object.assign(item, value);
-const job = (status: ShelfSortJob["status"], message: string, done?: number, total?: number): ShelfSortJob =>
+export const job = (status: ShelfSortJob["status"], message: string, done?: number, total?: number): ShelfSortJob =>
   ({ status, message, ...(total ? { done, total } : {}), updatedAt: now() });
 const emptyState = (): ShelfSortState =>
   ({ job: job("idle", ""), createdAt: null, taxonomy: null, leaves: [], items: [], waiting: [], ledger: false });
 
 /** Local time as Python's `datetime.now().isoformat()`, matching intake.py's logs. */
-function localStamp(date = new Date(), seconds = false) {
+export function localStamp(date = new Date(), seconds = false) {
   const pad = (n: number, width = 2) => String(n).padStart(width, "0");
   const base = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   return seconds ? base : `${base}.${pad(date.getMilliseconds(), 3)}`;
@@ -158,7 +189,7 @@ export async function loadTaxonomy(rootPath: string, folders: string[]): Promise
  * A folder's spelling on disk, each segment matched as macOS matches names (NFC), or
  * null when it is not there. A leaf renamed by hand is missing, never recreated.
  */
-async function findDir(rootPath: string, rel: string): Promise<string | null> {
+export async function findDir(rootPath: string, rel: string): Promise<string | null> {
   let found = "";
   for (const part of rel.split("/")) {
     const entries = await readdir(found ? join(rootPath, found) : rootPath, { withFileTypes: true }).catch(() => null);
@@ -234,15 +265,32 @@ function insertLeaf(text: string, domain: number, leaf: Record<string, unknown>)
   return `${text.slice(0, last.end)},\n${indent}${json}${text.slice(last.end)}`;
 }
 
+/** Rewrite one leaf of a file kept one leaf per line, on its own line; null for any other layout. */
+function replaceLeaf(text: string, domain: number, index: number, leaf: Record<string, unknown>): string | null {
+  const root = skipSpace(text, 0);
+  if (text[root] !== "{") return null;
+  const domains = items(text, root).list.find((e) => e.key === "domains");
+  const entry = domains && text[domains.start] === "[" ? items(text, domains.start).list[domain] : undefined;
+  const leaves = entry && text[entry.start] === "{" ? items(text, entry.start).list.find((e) => e.key === "leaves") : undefined;
+  const found = leaves && text[leaves.start] === "[" ? items(text, leaves.start).list[index] : undefined;
+  if (!found) return null;
+  const line = text.slice(found.start, found.end);
+  if (line.includes("\n") || !/^[ \t]+$/.test(text.slice(text.lastIndexOf("\n", found.start) + 1, found.start))) return null;
+  const json = /^\{\s*"(?:[^"\\]|\\.)*"\s*: /.test(line) ? pyJson(leaf) : JSON.stringify(leaf);
+  return text.slice(0, found.start) + json + text.slice(found.end);
+}
+
 /**
  * `_system/taxonomy.json` with these leaves added. Each becomes
  * `{name, def, incl: [], excl: [], ex: []}`, the entry `intake.py addleaf` writes. A file
  * kept one leaf per line (the real shelf's) keeps every line: the leaf goes after the
  * domain's last one, in the domain's own order. Any other layout is written as addleaf
  * writes it: the domain's leaves sorted by name, `json.dump(indent=1, ensure_ascii=False)`.
+ * `edits` replace the rules of existing leaves, keeping their other keys (`ex`), and are
+ * refused when the rules are no longer the ones they were written against.
  */
-export async function taxonomyWith(rootPath: string, leaves: ShelfNewLeaf[]) {
-  let text: string, tax: { domains: { name: string; leaves: { name: string }[] }[] };
+export async function taxonomyWith(rootPath: string, leaves: ShelfNewLeaf[], edits: ShelfLeafEdit[] = []) {
+  let text: string, tax: { domains: { name: string; leaves: ({ name: string } & Record<string, unknown>)[] }[] };
   try {
     text = await readFile(join(rootPath, "_system", "taxonomy.json"), "utf8");
     tax = JSON.parse(text);
@@ -256,9 +304,20 @@ export async function taxonomyWith(rootPath: string, leaves: ShelfNewLeaf[]) {
     if (!domain) throw new AppError("SHELF_LEAF", `_system/taxonomy.json에 없는 도메인입니다: ${leaf.domain}`);
     if (domain.leaves.some((l) => folderKey(String(l.name)) === folderKey(leaf.name)))
       throw new AppError("SHELF_LEAF", `${leafPath(leaf)}: 이 도메인에 같은 이름의 폴더가 이미 있습니다.`);
-    const entry = { name: leaf.name, def: leaf.def, incl: [], excl: [], ex: [] };
+    const entry = { name: leaf.name, def: leaf.def, incl: leaf.incl ?? [], excl: leaf.excl ?? [], ex: [] };
     domain.leaves.push(entry);
     kept = kept === null ? null : insertLeaf(kept, index, entry);
+  }
+  for (const edit of edits) {
+    const index = tax.domains.findIndex((d) => d.leaves.some((l) => `${d.name}/${l.name}` === edit.path));
+    const at = index < 0 ? -1 : tax.domains[index].leaves.findIndex((l) => `${tax.domains[index].name}/${l.name}` === edit.path);
+    if (at < 0) throw new AppError("SHELF_LEAF", `_system/taxonomy.json에 없는 폴더입니다: ${edit.path}`);
+    const leaf = tax.domains[index].leaves[at];
+    const lines = (value: unknown) => (Array.isArray(value) ? value.map(String) : []);
+    if (!sameRules(edit.base, { def: typeof leaf.def === "string" ? leaf.def.trim() : "", incl: lines(leaf.incl), excl: lines(leaf.excl) }))
+      throw new AppError("SHELF_RULES", `그사이 _system/taxonomy.json에서 ${edit.path}의 규칙이 바뀌었습니다. 규칙 초안을 다시 받으세요.`);
+    Object.assign(leaf, { def: edit.def, incl: edit.incl, excl: edit.excl });
+    kept = kept === null ? null : replaceLeaf(kept, index, at, leaf);
   }
   // The kept text must read back as exactly the taxonomy with the leaves appended.
   const readsBack = (candidate: string) => {
@@ -302,6 +361,13 @@ export function readDecisions(raw: unknown, papers: number, leaves: number): Map
   return decisions;
 }
 
+/** Replace `_system/taxonomy.json` atomically: it is the user's own file, never left half written. */
+export async function writeTaxonomy(rootPath: string, text: string) {
+  const temp = join(rootPath, "_system", ".taxonomy.json.researchbunny");
+  await writeFile(temp, text);
+  await rename(temp, join(rootPath, "_system", "taxonomy.json"));
+}
+
 /** Rebuild `index.json` the way `intake.py reindex` does (version 2; root PDFs are not listed). */
 export async function writeIndex(rootPath: string) {
   const index = { version: 2, generated: localStamp(new Date(), true), categories: {} as Record<string, string[]>, files: {} as Record<string, { category: string }> };
@@ -329,9 +395,18 @@ async function freeName(dir: string, name: string) {
   return candidate;
 }
 
+/** The part of a move the window shows. */
+const summary = ({ files: _files, taxonomy: _taxonomy, ...result }: Awaited<ReturnType<ShelfSorter["move"]>>): ShelfSortResult => result;
+
 export class ShelfSorter {
   active: AbortController | null = null;
   private applying = false;
+  /** Set by 재분류: its proposal is being made, so nothing here may move files or propose. */
+  reclassifying = () => false;
+  /** A proposal is being made here or files are being moved. */
+  busy() {
+    return !!this.active || this.applying;
+  }
 
   constructor(
     private db: Library,
@@ -384,12 +459,13 @@ export class ShelfSorter {
       "SELECT f.*,fo.rel_path AS folder FROM shelf_files f JOIN shelf_folders fo ON fo.id=f.folder_id WHERE f.root_id=? AND f.status NOT IN ('missing','hidden') ORDER BY f.rel_path",
     ).all(rootId) as Row[];
   }
-  private folders(rootId: string) {
+  folders(rootId: string) {
     return (this.db.db.prepare("SELECT rel_path FROM shelf_folders WHERE root_id=? AND present=1").all(rootId) as { rel_path: string }[]).map((r) => r.rel_path);
   }
 
   /** Proposes folders for the inbox; `uncategorized` also re-sorts what earlier runs parked in `_uncategorized`. */
   start(options: { uncategorized?: boolean } = {}): ShelfSortView {
+    if (this.reclassifying()) throw new AppError("BUSY", "재분류 후보를 찾는 중입니다. 끝난 뒤 다시 만드세요.");
     if (this.active || this.applying) throw new AppError("BUSY", this.active ? "수신함 정리 제안을 만드는 중입니다." : "파일을 옮기는 중입니다. 끝난 뒤 다시 만드세요.");
     if (!this.shelf.root() || !this.shelf.config()) throw new AppError("SHELF_CONFIG", "서고를 먼저 연결하세요.");
     if (!{ ...DEFAULT_AI, ...this.db.pref<AIConfig>("ai") }.aiEnabled)
@@ -643,14 +719,14 @@ export class ShelfSorter {
    * index.json is rebuilt, so intake.py and the app can keep taking turns.
    * `create` adds the new leaves some items go to before anything moves.
    */
-  apply(requested: { fileId: string; target: string }[], create: ShelfNewLeaf[] = []): Promise<ShelfSortResult> {
-    return this.move(requested, {
+  async apply(requested: { fileId: string; target: string }[], create: ShelfNewLeaf[] = []): Promise<ShelfSortResult> {
+    return summary(await this.move(requested, {
       from: (folder) => isInboxFolder(folder) || isUncategorizedFolder(folder),
       outside: "이미 수신함 밖에 있습니다.",
       changed: "파일이 바뀌었습니다. 제안을 다시 만드세요.",
       special: true,
       create,
-    });
+    }));
   }
 
   /**
@@ -672,13 +748,13 @@ export class ShelfSorter {
       reason: "미분류에 없는 논문입니다.",
     }));
     if (!parked.length) return { moved: 0, uncategorized: 0, duplicated: 0, skipped: elsewhere, ledger: false };
-    const result = await this.move(parked.map((r) => ({ fileId: r.id, target })), {
+    const result = summary(await this.move(parked.map((r) => ({ fileId: r.id, target })), {
       from: isUncategorizedFolder,
       outside: "미분류에 없는 파일입니다.",
       changed: "파일이 바뀌었습니다. 서고를 다시 스캔한 뒤 옮기세요.",
       special: false,
       create: input.create ? [input.create] : [],
-    });
+    }));
     result.skipped.unshift(...elsewhere);
     return result;
   }
@@ -704,7 +780,7 @@ export class ShelfSorter {
       domains.push({
         name,
         leaves: taxonomy.leaves.filter((l) => l.domain === name)
-          .map(({ path, domain, name: leaf, def }) => ({ path, domain, name: leaf, def, missing: !present.has(leaf.normalize("NFC")) })),
+          .map(({ path, domain, name: leaf, def, incl, excl }) => ({ path, domain, name: leaf, def, incl, excl, missing: !present.has(leaf.normalize("NFC")) })),
       });
     }
     return { taxonomy: taxonomy.source, domains };
@@ -769,30 +845,25 @@ export class ShelfSorter {
    * Make planned leaves: the folder first, then (with `_system/taxonomy.json`) the
    * entry `intake.py addleaf` writes, read fresh and replaced atomically.
    */
-  private async makeLeaves(rootPath: string, taxonomy: Taxonomy, planned: PlannedLeaf[]) {
-    if (!planned.length) return;
-    const text = taxonomy.source === "file" ? await taxonomyWith(rootPath, planned) : null;
+  private async makeLeaves(rootPath: string, taxonomy: Taxonomy, planned: PlannedLeaf[], edits: ShelfLeafEdit[] = []): Promise<TaxonomyChange | null> {
+    if (!planned.length && !edits.length) return null;
+    const text = taxonomy.source === "file" ? await taxonomyWith(rootPath, planned, edits) : null;
     for (const leaf of planned) if (!leaf.exists) await mkdir(join(rootPath, leaf.dir));
-    if (text === null) return;
-    const temp = join(rootPath, "_system", ".taxonomy.json.researchbunny");
-    await writeFile(temp, text);
-    await rename(temp, join(rootPath, "_system", "taxonomy.json"));
+    if (text === null) return null;
+    const before = await readFile(join(rootPath, "_system", "taxonomy.json"), "utf8");
+    await writeTaxonomy(rootPath, text);
+    return { before, after: text };
   }
 
   /**
    * The one path every move takes. Destinations are taxonomy leaves (and, for the
    * inbox sort, `_uncategorized` and `_duplicated`); a leaf whose folder is gone is
-   * refused, never recreated, unless `create` made it in this call.
+   * refused, never recreated, unless `create` made it in this call. `files` lists
+   * what moved and `taxonomy` the rules written, so 재분류 can take both back.
    */
-  private async move(requested: { fileId: string; target: string }[], options: {
-    /** Folders a file may leave. */
-    from: (folder: string) => boolean;
-    outside: string;
-    changed: string;
-    special: boolean;
-    create: ShelfNewLeaf[];
-  }): Promise<ShelfSortResult> {
+  async move(requested: { fileId: string; target: string }[], options: MoveOptions): Promise<ShelfSortResult & { files: MovedFile[]; taxonomy: TaxonomyChange | null }> {
     if (this.active) throw new AppError("BUSY", "제안을 만드는 중에는 파일을 옮길 수 없습니다.");
+    if (this.reclassifying()) throw new AppError("BUSY", "재분류 후보를 찾는 중에는 파일을 옮길 수 없습니다.");
     // Only the move that set the flag clears it: a second request must not free a move still running.
     if (this.applying) throw new AppError("BUSY", "파일을 옮기는 중입니다. 끝난 뒤 다시 시도하세요.");
     this.applying = true;
@@ -812,7 +883,8 @@ export class ShelfSorter {
     const added = await this.planLeaves(root.path, taxonomy, options.create);
     return await this.shelf.hold(async () => {
       const result: ShelfSortResult = { moved: 0, uncategorized: 0, duplicated: 0, skipped: [], ledger };
-      await this.makeLeaves(root.path, taxonomy, added);
+      const files: MovedFile[] = [];
+      const written = await this.makeLeaves(root.path, taxonomy, added, options.edits);
       if (added.length) result.created = added.map((l) => l.path);
       const dirs = new Map<string, string | null>(added.map((l) => [l.path, l.dir]));
       for (const leaf of added) leaves.add(leaf.path);
@@ -820,17 +892,22 @@ export class ShelfSorter {
         if (!dirs.has(target)) dirs.set(target, await findDir(root.path, target));
         return dirs.get(target)!;
       };
+      const names = new Map<string, Set<string>>();
+      const namesIn = async (dir: string) => {
+        if (!names.has(dir)) names.set(dir, new Set((await readdir(join(root.path, dir))).filter((n) => !n.startsWith(".") && n.toLowerCase().endsWith(".pdf")).map(shelfNameKey)));
+        return names.get(dir)!;
+      };
       const filed: string[] = [], parked: string[] = [], done = new Set<string>();
       for (const { fileId, target } of requested) {
         const row = this.shelf.file(fileId);
         const skip = (reason: string) => result.skipped.push({ relPath: row?.rel_path || fileId, reason });
         if (!row || row.root_id !== root.id || row.status === "missing") { skip("서고에서 찾을 수 없습니다."); continue; }
         const from = parentRel(row.rel_path) ?? "";
-        if (!options.from(from)) { skip(options.outside); continue; }
-        if (!leaves.has(target) && !special.has(target)) { skip("분류 기준에 없는 폴더입니다."); continue; }
-        const dir = special.has(target) ? onDisk.get(target.normalize("NFC")) ?? target : await leafDir(target);
+        if (!options.from(from, fileId)) { skip(options.outside); continue; }
+        if (!options.back && !leaves.has(target) && !special.has(target)) { skip("분류 기준에 없는 폴더입니다."); continue; }
+        const dir = special.has(target) ? onDisk.get(target.normalize("NFC")) ?? target : target ? await leafDir(target) : "";
         if (dir === null) {
-          skip(taxonomy.source === "file" ? "폴더가 서고에 없습니다. 손으로 이름을 바꿨거나 지웠다면 _system/taxonomy.json도 고치세요." : "폴더가 서고에 없습니다. 서고를 다시 스캔하세요.");
+          skip(options.back ? `원래 폴더가 서고에 없습니다: ${target}` : taxonomy.source === "file" ? "폴더가 서고에 없습니다. 손으로 이름을 바꿨거나 지웠다면 _system/taxonomy.json도 고치세요." : "폴더가 서고에 없습니다. 서고를 다시 스캔하세요.");
           continue;
         }
         if (dir === from) { done.add(fileId); continue; }
@@ -839,7 +916,12 @@ export class ShelfSorter {
         if (!before?.isFile()) { skip("파일이 없습니다. 서고를 다시 스캔하세요."); continue; }
         if (before.size !== row.size) { skip(options.changed); continue; }
         if (special.has(target)) await mkdir(join(root.path, dir), { recursive: true });
-        const rel = `${dir}/${await freeName(join(root.path, dir), basename(row.rel_path))}`;
+        if (options.refuseCopies && (await namesIn(dir)).has(shelfNameKey(basename(row.rel_path)))) {
+          skip("같은 이름의 논문이 이미 그 폴더에 있습니다.");
+          continue;
+        }
+        const name = await freeName(join(root.path, dir), basename(row.rel_path));
+        const rel = dir ? `${dir}/${name}` : name;
         const entry = { id: -100, src: row.rel_path, dst: rel, st: "moving", ts: localStamp(), by: "ResearchBunny" };
         if (ledger) await appendFile(moveLog, pyJson(entry) + "\n");
         try {
@@ -850,6 +932,8 @@ export class ShelfSorter {
           continue;
         }
         done.add(fileId);
+        names.get(dir)?.add(shelfNameKey(name));
+        files.push({ fileId, from, to: rel, size: row.size });
         try {
           if (dir.split("/").some((part) => excluded.has(part.normalize("NFC")))) this.shelf.release(row.id, join(root.path, rel));
           else this.shelf.relocate(row.id, rel, Math.trunc((await stat(join(root.path, rel)).catch(() => before)).mtimeMs));
@@ -862,13 +946,15 @@ export class ShelfSorter {
         else result.moved++;
         (target === SHELF_UNCATEGORIZED || target === SHELF_DUPLICATED ? parked : filed).push(rel);
       }
-      if (ledger && filed.length + parked.length + added.length) {
+      const edits = written ? options.edits ?? [] : [];
+      if (ledger && filed.length + parked.length + added.length + edits.length) {
         const stamp = localStamp(new Date(), true);
         await mkdir(join(root.path, "_system", "logs"), { recursive: true });
         // A leaf the app added gets its own block, the way a person would note an addleaf.
         await appendFile(join(root.path, "_system", "logs", `intake-${localStamp().slice(0, 10)}.md`),
           (added.length ? `\n## addleaf ${stamp} · ResearchBunny\n${added.map((l) => `- ${l.path}${l.def ? ` — ${l.def}` : ""}\n`).join("")}` : "") +
-          (filed.length + parked.length ? `\n## run ${stamp} · ResearchBunny\n${filed.map((r) => `- ${r}\n`).join("")}${parked.map((r) => `- (uncategorized) ${r}\n`).join("")}` : ""));
+          (edits.length ? `\n## taxonomy ${stamp} · ResearchBunny\n${edits.map((e) => `- ${e.path}: def, incl, excl\n`).join("")}` : "") +
+          (filed.length + parked.length ? `\n## ${options.heading ?? "run"} ${stamp} · ResearchBunny\n${filed.map((r) => `- ${r}\n`).join("")}${parked.map((r) => `- (uncategorized) ${r}\n`).join("")}` : ""));
         if (filed.length + parked.length) await writeIndex(root.path);
       }
       // The saved job describes what is left to review, never a past move: that is the caller's result.
@@ -884,7 +970,7 @@ export class ShelfSorter {
         leaves: [...state.leaves, ...added.filter((a) => !state.leaves.some((l) => l.path === a.path)).map(({ path, domain, name, def }) => ({ path, domain, name, def }))],
         job: state.job.status === "ready" ? job("ready", `남은 제안 ${items.length}편 · 옮길 논문 ${left}편`) : state.job,
       });
-      return result;
+      return { ...result, files, taxonomy: written };
     });
     } finally {
       this.applying = false;

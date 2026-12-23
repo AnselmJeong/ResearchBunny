@@ -3993,6 +3993,38 @@ html[data-theme="dark"] .selection-bar .primary {
   .shelf-new-leaf .form-grid { grid-template-columns: 1fr; }
 }
 
+/* 재분류: a folder's rules, then the papers to move; only the middle scrolls. */
+.shelf-reclass-rules, .shelf-reclass-list { flex: 1; min-height: 140px; overflow: auto; }
+.shelf-reclass-list { border-top: 1px solid var(--border); }
+.shelf-reclass-list > .subtle { padding: 12px 6px; }
+/* Room for the scrollbar beside the fields. */
+.shelf-reclass-rules { padding-right: 14px; }
+.shelf-reclass-rules .field { margin: 10px 0; }
+.shelf-reclass-rules .input-pair input { flex: 1; min-width: 0; }
+.shelf-reclass-rules .input-pair button { flex-shrink: 0; }
+.shelf-reclass .shelf-sort-items { overflow: visible; min-height: 0; border-top: 0; }
+.shelf-reclass .shelf-sort-items li { grid-template-columns: auto minmax(0, 1fr); }
+.shelf-reclass .shelf-sort-items .danger { font-size: 12px; }
+.shelf-reclass-undo { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin: 4px 0 8px; font-size: 12px; }
+.shelf-reclass-undo > .subtle { min-width: 0; overflow-wrap: anywhere; }
+.shelf-reclass-undo .shelf-sort-actions { display: inline-flex; align-items: center; gap: 12px; }
+.shelf-reclass-group { border-bottom: 1px solid var(--border); }
+.shelf-reclass-group > summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 10px 6px; cursor: pointer; }
+.shelf-reclass-group > summary::before { content: "›"; color: var(--muted); }
+.shelf-reclass-group[open] > summary::before { transform: rotate(90deg); }
+.shelf-reclass-group > summary > span:first-of-type { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+.shelf-reclass-group > ul { padding-left: 20px; }
+.shelf-reclass-edits { margin: 14px 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.shelf-reclass-edit { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.shelf-reclass-edit summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.shelf-reclass-diff { list-style: none; margin: 8px 0; padding: 0; font-size: 12px; }
+.shelf-reclass-diff li { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 8px; padding: 3px 0; overflow-wrap: anywhere; }
+.shelf-reclass-diff del { color: var(--danger); }
+.shelf-reclass-diff ins { text-decoration: none; color: var(--accent); }
+.shelf-tree > .shelf-new-folder { display: grid; grid-template-columns: 15px minmax(0, 1fr); align-items: center; gap: 8px; width: 100%; padding: 6px 10px 6px 30px; border: 0; background: transparent; color: var(--accent); font-size: 12px; text-align: left; }
+.shelf-tree > .shelf-new-folder:hover { background: var(--accent-soft); }
+.shelf-tree > .shelf-new-folder .topic-name { overflow-wrap: anywhere; line-height: 1.5; }
+
 /* What the search box searches: OpenAlex in 문헌 탐색, the shelf or a folder, or the list on screen. */
 .search-scope {
   display: inline-flex;

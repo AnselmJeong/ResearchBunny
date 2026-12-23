@@ -8,7 +8,7 @@ import type { PassageAnswer, PassageSearchResult, PassageStatus } from "./passag
 import type { ScreeningJob, ScreeningSnapshot } from "./screening";
 import type { EvidenceJob, EvidenceTableConfig, EvidenceTableView } from "./evidence";
 import type { ScholarPenState } from "./scholarpen";
-import type { ShelfAdoptResult, ShelfMovePreview, ShelfStatusResult, ShelfRelated, ShelfSearchResult, ShelfCandidate, ParsedFilename, ShelfFileInfo, ShelfSortResult, ShelfSortView, ShelfLeafList } from "./shelf";
+import type { ShelfAdoptResult, ShelfMovePreview, ShelfStatusResult, ShelfRelated, ShelfSearchResult, ShelfCandidate, ParsedFilename, ShelfFileInfo, ShelfSortResult, ShelfSortView, ShelfLeafList, ShelfReclassDraft, ShelfReclassResult, ShelfReclassView } from "./shelf";
 import type {
   Snapshot,
   ListResult,
@@ -36,6 +36,14 @@ import type {
 const id = z.string().min(1).max(160);
 /** A leaf to add while filing; the service checks the name and the domain against the shelf. */
 const newLeaf = z.object({ domain: z.string().max(500), name: z.string().max(500), def: z.string().max(2000).default("") });
+/** Generous: `base` echoes rules a person keeps by hand in taxonomy.json. */
+const ruleLines = z.array(z.string().max(1000)).max(200);
+const leafRules = z.object({ def: z.string().max(2000), incl: ruleLines, excl: ruleLines });
+/** A reclassification's leaf with its rules, and the changed rules of leaves it overlaps. */
+const reclassTarget = {
+  leaf: leafRules.extend({ domain: z.string().max(500), name: z.string().trim().min(1).max(500) }),
+  edits: z.array(leafRules.extend({ path: z.string().min(1).max(1000), base: leafRules })).max(10).default([]),
+};
 const chatContext = z.discriminatedUnion("kind", [z.object({ kind: z.literal("abstract") }).strict(), z.object({ kind: z.literal("pdf-fulltext"), attachmentId: id }).strict()]);
 const chatTarget = { projectId: id, workId: id, context: chatContext.optional(), threadId: id.optional() };
 const pdfTarget = { projectId: id, workId: id, attachmentId: id };
@@ -524,6 +532,16 @@ export const schemas = {
     domain: z.string().max(500),
     name: z.string().trim().min(1).max(500),
   }),
+  /** 재분류: the saved proposal, folders the taxonomy does not know, and what can be undone. */
+  shelfReclassState: z.object({}),
+  /** An AI draft of a leaf's rules, and of the rules it changes in leaves it overlaps. `note`: the user's own words. */
+  shelfReclassDraft: z.object({ domain: z.string().max(500), name: z.string().trim().min(1).max(500), note: z.string().trim().max(2000).default("") }),
+  shelfReclassStart: z.object(reclassTarget),
+  shelfReclassCancel: z.object({}),
+  /** Write the rules and move the approved papers; no papers just registers the leaf. */
+  shelfReclassApply: z.object({ ...reclassTarget, fileIds: z.array(id).max(10000) }),
+  shelfReclassUndo: z.object({}),
+  shelfReclassIgnore: z.object({ path: z.string().min(1).max(1000), ignored: z.boolean() }),
   duplicates: z.object({ workId: id }),
   merge: z.object({ keepId: id, removeId: id }),
   undoMerge: z.object({}),
@@ -541,7 +559,7 @@ const READ_ONLY = new Set<Command>([
   "screeningState", "screeningDraft", "evidenceTable", "exportEvidence", "scholarpenState",
   "snapshot", "projectStats", "list", "inspect", "attachments", "saveUi", "duplicates", "exportPreview", "pdfExportPreview", "pdfDownloadPreview",
   "missingPdfs", "openChromeLogin", "shelfStatus", "shelfMovePreview", "shelfRelated", "shelfSearch", "workLinks", "shelfFile", "shelfReveal",
-  "chooseShelfRoot", "shelfSortState", "shelfLeaves", "shelfLeafDraft",
+  "chooseShelfRoot", "shelfSortState", "shelfLeaves", "shelfLeafDraft", "shelfReclassState", "shelfReclassDraft",
   "passageSearch", "passageAsk", "passageAskCancel", "passageStatus", "importItems", "previewTrashDeletion", "previewBib", "seedQueries",
   "testConnection", "openExternal",
 ]);
@@ -717,6 +735,13 @@ export interface Outputs {
   shelfLeaves: ShelfLeafList;
   shelfFileInto: ShelfSortResult;
   shelfLeafDraft: { def: string };
+  shelfReclassState: ShelfReclassView;
+  shelfReclassDraft: ShelfReclassDraft;
+  shelfReclassStart: ShelfReclassView;
+  shelfReclassCancel: void;
+  shelfReclassApply: ShelfReclassResult;
+  shelfReclassUndo: ShelfReclassResult;
+  shelfReclassIgnore: void;
   duplicates: WorkView[];
   merge: void;
   undoMerge: boolean;

@@ -1,6 +1,6 @@
 // Shelf ("서고"): the app-wide PDF library kept outside projects. Indexing is
 // read-only; the app's own downloads and imports are added to the root (inbox),
-// only an approved inbox sort (수신함 정리) moves PDFs, and only a permanent
+// only an approved inbox sort (수신함 정리) or reclassification (재분류) moves PDFs, and only a permanent
 // deletion from the trash that was confirmed with "delete the PDFs" deletes them.
 // By default that deletion hides the PDFs from the app and leaves them on disk.
 export const DEFAULT_SHELF_EXCLUDE = ["_system", "_news", "_to_delete", "_duplicated", "_summaries"];
@@ -32,11 +32,14 @@ export interface ShelfNewLeaf {
   domain: string;
   name: string;
   def: string;
+  /** What belongs here and what goes elsewhere; only 재분류 fills these, other new leaves start without. */
+  incl?: string[];
+  excl?: string[];
 }
 /** Destinations for filing by hand: every domain (empty ones too) with its leaves. */
 export interface ShelfLeafList {
   taxonomy: "file" | "folders";
-  domains: { name: string; leaves: (ShelfSortLeaf & { missing: boolean })[] }[];
+  domains: { name: string; leaves: (ShelfSortLeaf & { missing: boolean; incl: string[]; excl: string[] })[] }[];
 }
 export const leafPath = (leaf: Pick<ShelfNewLeaf, "domain" | "name">) => (leaf.domain ? `${leaf.domain}/${leaf.name}` : leaf.name);
 /** How macOS and SMB shares compare folder names: Unicode-normalised and case-insensitive. */
@@ -127,6 +130,83 @@ export interface ShelfSortResult {
   created?: string[];
 }
 
+// 재분류: a leaf the user made or changed is written into the taxonomy with its rules,
+// and the papers already filed elsewhere that belong there are proposed and moved.
+
+/** One leaf's rules as `_system/taxonomy.json` keeps them. */
+export interface ShelfRules {
+  def: string;
+  incl: string[];
+  excl: string[];
+}
+/** The leaf a reclassification fills, with the rules papers are judged by. */
+export interface ShelfReclassLeaf extends ShelfRules {
+  domain: string;
+  name: string;
+}
+/** New rules for another leaf the target overlaps. `base` is what they were written against. */
+export interface ShelfLeafEdit extends ShelfRules {
+  path: string;
+  base: ShelfRules;
+}
+/** A folder on the shelf that `_system/taxonomy.json` does not know. */
+export interface ShelfNewFolder {
+  id: string;
+  path: string;
+  domain: string;
+  name: string;
+  count: number;
+  /** The user said to leave it unregistered: no notice, still offered in the window. */
+  ignored: boolean;
+  /** Leaves of the domain whose folder is gone: this one may be such a leaf renamed by hand. */
+  gone: string[];
+}
+export type ShelfReclassVerdict = "in" | "maybe" | "out";
+export interface ShelfReclassItem {
+  fileId: string;
+  relPath: string;
+  folder: string;
+  title: string;
+  year: number | null;
+  authors: string[];
+  verdict: ShelfReclassVerdict;
+  reason: string;
+  /** Borderline papers are decided by group: an index into `groups`. */
+  group?: number;
+  /** The target folder already holds a file of this name, so moving it would make a second copy. */
+  existing?: string;
+}
+export interface ShelfReclassState {
+  job: ShelfSortJob;
+  createdAt: string | null;
+  leaf: ShelfReclassLeaf | null;
+  edits: ShelfLeafEdit[];
+  items: ShelfReclassItem[];
+  groups: string[];
+  /** Papers the search ranked for this leaf, and how many of them the AI judged before it stopped. */
+  ranked: number;
+  judged: number;
+}
+export interface ShelfReclassView extends ShelfReclassState {
+  folders: ShelfNewFolder[];
+  /** The latest reclassification that can still be taken back. */
+  undo: { at: string; path: string; moved: number; rules: boolean } | null;
+}
+export interface ShelfReclassDraft extends ShelfRules {
+  edits: ShelfLeafEdit[];
+}
+export interface ShelfReclassResult {
+  moved: number;
+  skipped: { relPath: string; reason: string }[];
+  ledger: boolean;
+  /** `_system/taxonomy.json` was written. */
+  rules: boolean;
+  /** Undo only: the rules stayed because papers are still in the folder or the file changed since. */
+  kept?: string;
+}
+export const sameRules = (a: ShelfRules, b: ShelfRules) =>
+  a.def === b.def && a.incl.join("\n") === b.incl.join("\n") && a.excl.join("\n") === b.excl.join("\n");
+
 // Retrieval prompts from the EmbeddingGemma 2 model card
 // (ai.google.dev/gemma/docs/embeddinggemma/model_card_2): documents use
 // `title: {title} | text: {content}` with `title: none` when untitled, queries use
@@ -215,6 +295,8 @@ export interface ShelfSummary {
   total: number;
   counts: ShelfIndexCounts;
   job: ShelfJob;
+  /** Folders the taxonomy does not know, as of the last scan. */
+  newFolders?: ShelfNewFolder[];
 }
 export interface ShelfConfig {
   path: string;

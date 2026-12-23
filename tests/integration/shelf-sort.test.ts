@@ -398,8 +398,8 @@ test("filing 미분류 by hand: an existing leaf, a new leaf in a taxonomy.json 
   expect(list.taxonomy).toBe("file");
   expect(list.domains.map((d: { name: string }) => d.name)).toEqual(["01 Brain", "02 Mind"]);
   expect(list.domains[0].leaves).toEqual([
-    { path: MEMORY, domain: "01 Brain", name: "Memory", def: "Hippocampal memory systems.", missing: false },
-    { path: PAIN, domain: "01 Brain", name: "Pain", def: "Pain and nociception.", missing: false },
+    { path: MEMORY, domain: "01 Brain", name: "Memory", def: "Hippocampal memory systems.", incl: ["replay", "consolidation"], excl: ["sleep physiology -> Sleep"], missing: false },
+    { path: PAIN, domain: "01 Brain", name: "Pain", def: "Pain and nociception.", incl: ["nociceptive circuits"], excl: [], missing: false },
   ]);
 
   // An existing leaf: no AI call, the row keeps its work, hash stamp and attachment at the new path.
@@ -501,7 +501,7 @@ test("a leaf renamed or removed by hand is never recreated; the sort window can 
   const gone = "폴더가 서고에 없습니다. 손으로 이름을 바꿨거나 지웠다면 _system/taxonomy.json도 고치세요.";
 
   // The picker shows the leaf as missing, and neither path recreates it.
-  expect((await service.call("shelfLeaves", {})).domains[1].leaves).toEqual([{ path: SLEEP, domain: "02 Mind", name: "Sleep", def: "Sleep and circadian rhythms.", missing: true }]);
+  expect((await service.call("shelfLeaves", {})).domains[1].leaves).toEqual([{ path: SLEEP, domain: "02 Mind", name: "Sleep", def: "Sleep and circadian rhythms.", incl: [], excl: [], missing: true }]);
   expect((await fileInto(service, { workIds: [workOf(service, KO)], target: SLEEP })).skipped).toEqual([{ relPath: KO, reason: gone }]);
   const choi = row(service, INBOX.choi)!;
   const applied = await service.call("shelfSortApply", { items: [{ fileId: choi.id, target: SLEEP }] });
