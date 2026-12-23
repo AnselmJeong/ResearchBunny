@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, CircleAlert, Folder, FolderDot, Inbox, LibraryBig, Plus, WifiOff } from "lucide-react";
+import { ChevronDown, ChevronRight, CircleAlert, Folder, FolderDot, FolderPlus, Inbox, LibraryBig, Plus, WifiOff } from "lucide-react";
 import { SHELF_ALL, SHELF_INBOX, SHELF_REVIEW, type ShelfFolderNode, type ShelfSummary } from "../../shared/shelf";
 
 const OPEN_KEY = "researchbunny.shelfOpenFolders";
@@ -22,12 +22,14 @@ export function shelfJobLabel(shelf: ShelfSummary) {
   return "";
 }
 
-export function ShelfTree({ shelf, scope, scopeId, navigate, onSetup }: {
+export function ShelfTree({ shelf, scope, scopeId, navigate, onSetup, onRegister }: {
   shelf: ShelfSummary;
   scope: string;
   scopeId: string;
   navigate: (scope: "shelf", id?: string) => void;
   onSetup: () => void;
+  /** Opens 재분류 for a folder the taxonomy does not know. */
+  onRegister: (path: string) => void;
 }) {
   // The shelf starts folded so the sidebar opens tidy; its folders' own open state is remembered.
   const [open, setOpen] = useState(false);
@@ -45,6 +47,7 @@ export function ShelfTree({ shelf, scope, scopeId, navigate, onSetup }: {
   }
   const active = (id: string) => scope === "shelf" && scopeId === id;
   const status = shelfJobLabel(shelf);
+  const fresh = (shelf.newFolders || []).filter((f) => !f.ignored);
   const Chevron = open ? ChevronDown : ChevronRight;
   const branch = (folder: ShelfFolderNode, depth: number) => {
     const kids = children.get(folder.id) || [];
@@ -73,6 +76,12 @@ export function ShelfTree({ shelf, scope, scopeId, navigate, onSetup }: {
           : <span className="nav-count">{shelf.total.toLocaleString()}</span>}
       </button>
     </div>
+    {/* Outside the folded branches: this is a question, not a folder to browse. */}
+    {!!fresh.length && <button className="shelf-new-folder" title={fresh.map((f) => f.path).join("\n")}
+      data-help="서고에는 있지만 _system/taxonomy.json에 없는 폴더입니다. 등록하면 분류 규칙을 정하고, 다른 폴더에서 옮겨 올 논문을 찾습니다. 등록하지 않으면 수신함 정리가 이 폴더로 보내지 않습니다."
+      onClick={() => onRegister(fresh[0].path)}>
+      <FolderPlus size={15} /><span className="topic-name">새 폴더 등록: {fresh[0].name}{fresh.length > 1 ? ` 외 ${fresh.length - 1}` : ""}</span>
+    </button>}
     {open && <div className="archive-branches shelf-branches" aria-label="서고 폴더">
       {shelf.inbox > 0 && <button className={active(SHELF_INBOX) ? "active" : ""} aria-current={active(SHELF_INBOX) ? "page" : undefined}
         data-help="서고 루트에 새로 들어온, 아직 정리하지 않은 PDF입니다. 목록 위의 수신함 정리로 폴더를 제안받고 옮길 수 있습니다." onClick={() => navigate("shelf", SHELF_INBOX)}>

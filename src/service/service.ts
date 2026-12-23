@@ -57,6 +57,7 @@ import { PassageSearch } from "./passages/search";
 import { PassageAnswerer } from "./passages/answer";
 import { SHELF_ALL } from "../shared/shelf";
 import { ShelfSorter } from "./shelf/sorter";
+import { ShelfReclassifier } from "./shelf/reclassifier";
 import { searchEvidence, type SearchKeys } from "./chat/search";
 import type { ChatSource } from "../shared/chat";
 export class Service {
@@ -82,6 +83,7 @@ export class Service {
   passageSearch: PassageSearch;
   answers: PassageAnswerer;
   sorter: ShelfSorter;
+  reclassifier: ShelfReclassifier;
   genealogy: GenealogyEngine;
   research: ResearchEngine;
   /** The Ollama Cloud decision model, for screening. */
@@ -130,7 +132,10 @@ export class Service {
       return vector && key ? { vector, model: vectorModel(key) } : null;
     });
     // Each shelf pass may bring new PDFs; their passages follow without waiting for a timer.
-    this.shelf.afterCycle = () => void this.passages.run();
+    this.shelf.afterCycle = () => {
+      void this.passages.run();
+      void this.reclassifier.refresh();
+    };
     this.chat = new ArticleChat(this.db, () => this.settings(), () => this.secrets, new ChatProvider(this.ollama, this.codex, () => this.secrets.openai, fetch, this.claude), emit, (query, keys, signal) => this.evidence(query, keys, signal), (projectId, workId, attachmentId, signal) => this.reader.context({ projectId, workId, attachmentId }, signal));
     this.ai = new AIProvider(
       this.db,
@@ -195,6 +200,7 @@ export class Service {
       },
     });
     this.sorter = new ShelfSorter(this.db, this.shelf, this.shelfQueries, this.ai, emit);
+    this.reclassifier = new ShelfReclassifier(this.db, this.shelf, this.sorter, this.ai, emit);
     this.evidenceTables = new EvidenceTables({
       db: this.db,
       ai: new GenealogyAI(this.db, { codex: this.codex, claude: this.claude, ollama: this.ollama }, models),
@@ -234,7 +240,7 @@ export class Service {
       emit,
       pubmedKey: () => this.secrets.pubmed,
       shelfWritable: () => this.shelfWritable().then(() => true, () => false),
-      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || !!this.sorter.active,
+      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.sorting(),
       tools: genealogyTools,
     });
     this.research = new ResearchEngine({
@@ -250,7 +256,7 @@ export class Service {
       folderWorks: (folderId) => this.db.shelfScope(folderId),
       indexed: (ids) => this.indexedWorks(ids),
       shelfWritable: () => this.shelfWritable().then(() => true, () => false),
-      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || !!this.sorter.active,
+      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.sorting(),
       tools: genealogyTools,
     });
   }
@@ -269,6 +275,10 @@ export class Service {
     const ids = trashTargets(this.db, projectId, selected);
     const shelfFiles = this.shelf.filesOf(ids);
     return { ...deleteTrashedWorks(this.db, projectId, ids), shelfFiles };
+  }
+  /** A proposal for shelf moves is being made: 수신함 정리 or 재분류. */
+  private sorting() {
+    return !!this.sorter.active || !!this.reclassifier.active;
   }
   /** Downloads and imports are stored in the shelf inbox: refuse to start while a configured shelf is offline. */
   private async shelfWritable() {
@@ -341,7 +351,7 @@ export class Service {
     this.downloadsSyncing.unref?.();
   }
   busy() {
-    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || !!this.sorter.active || this.genealogy.active.size > 0 || this.research.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0;
+    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || this.sorting() || this.genealogy.active.size > 0 || this.research.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0;
   }
   settings(): Settings {
     const saved = this.db.pref<Partial<AIConfig>>("ai");
@@ -389,7 +399,7 @@ export class Service {
           runs: this.db.runs(projectId),
           counts: this.db.counts(projectId),
           settings: this.settings(),
-          shelf: this.shelf.summary(projectId),
+          shelf: { ...this.shelf.summary(projectId), newFolders: this.reclassifier.folders() },
           genealogies: this.genealogy.store.list(projectId),
           researches: this.research.store.list(projectId),
           screening: this.screener.snapshot(projectId),
@@ -743,7 +753,7 @@ export class Service {
       case "genealogyType": { const p = schemas.genealogyType.parse(args); return this.genealogy.setType(p.id, p.workId, p.type); }
       case "genealogyStart": {
         const p = schemas.genealogyStart.parse(args);
-        if (this.genealogy.active.size === 0 && (this.discovery.active.size || this.pdf.active.size || this.downloads.active.size || this.sorter.active))
+        if (this.genealogy.active.size === 0 && (this.discovery.active.size || this.pdf.active.size || this.downloads.active.size || this.sorting()))
           throw new AppError("BUSY", "진행 중인 탐색·가져오기·원문 확보·정리 작업이 끝난 뒤 실행하세요.");
         return this.genealogy.start(p.id, p.step, p.auto);
       }
@@ -755,7 +765,7 @@ export class Service {
       case "genealogyChapter": { const p = schemas.genealogyChapter.parse(args); return this.genealogy.chapter(p.id, p.file); }
       case "genealogyRewrite": {
         const p = schemas.genealogyRewrite.parse(args);
-        if (this.genealogy.active.size === 0 && (this.discovery.active.size || this.pdf.active.size || this.downloads.active.size || this.sorter.active))
+        if (this.genealogy.active.size === 0 && (this.discovery.active.size || this.pdf.active.size || this.downloads.active.size || this.sorting()))
           throw new AppError("BUSY", "진행 중인 탐색·가져오기·원문 확보·정리 작업이 끝난 뒤 실행하세요.");
         return this.genealogy.rewrite(p.id, p.uid);
       }
@@ -939,7 +949,7 @@ export class Service {
         const p = schemas.shelfConfigure.parse(args);
         const root = this.shelf.root();
         // Downloads, imports and inbox sorting write into the shelf folder while they run.
-        if (root && resolve(p.path) !== root.path && (this.pdf.active.size || this.downloads.active.size || this.sorter.active))
+        if (root && resolve(p.path) !== root.path && (this.pdf.active.size || this.downloads.active.size || this.sorting()))
           throw new AppError("BUSY", "PDF 확보·가져오기·수신함 정리가 끝난 뒤 서고 위치를 바꾸세요.");
         await this.shelf.configure(p);
         void this.shelf.scan("configure");
@@ -1044,6 +1054,25 @@ export class Service {
         return this.sorter.fileInto(schemas.shelfFileInto.parse(args));
       case "shelfLeafDraft":
         return this.sorter.draftDefinition(schemas.shelfLeafDraft.parse(args));
+      case "shelfReclassState":
+        await this.reclassifier.refresh();
+        return this.reclassifier.view();
+      case "shelfReclassDraft":
+        return this.reclassifier.draft(schemas.shelfReclassDraft.parse(args));
+      case "shelfReclassStart":
+        return this.reclassifier.start(schemas.shelfReclassStart.parse(args));
+      case "shelfReclassCancel":
+        this.reclassifier.cancel();
+        return;
+      case "shelfReclassApply":
+        return this.reclassifier.apply(schemas.shelfReclassApply.parse(args));
+      case "shelfReclassUndo":
+        return this.reclassifier.undo();
+      case "shelfReclassIgnore": {
+        const p = schemas.shelfReclassIgnore.parse(args);
+        this.reclassifier.ignore(p.path, p.ignored);
+        return;
+      }
       case "shutdown":
         clearTimeout(this.downloadsSyncing);
         this.downloads.stopRecoveryMonitor();
@@ -1052,6 +1081,7 @@ export class Service {
         this.passages.stop();
         this.answers.stop();
         this.sorter.cancel();
+        this.reclassifier.cancel();
         this.chat.close();
         this.codex.close();
         this.claude.close();
