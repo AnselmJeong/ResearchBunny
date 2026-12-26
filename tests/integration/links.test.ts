@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Library } from "../../src/service/db/database";
-import { OpenAlex } from "../../src/service/providers/openalex";
+import { fromOpenAlex, OpenAlex } from "../../src/service/providers/openalex";
 import { LinkedDiscoveries } from "../../src/service/providers/linked-discoveries";
 import { Links, type SimilarSource } from "../../src/service/discovery/links";
 import { Service } from "../../src/service/service";
@@ -199,4 +199,47 @@ test("the workLinks command validates input and answers through the service", as
     service.db.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("the flow view fetches works many papers share, ranks them, and leaves the project alone", async () => {
+  await withDb(async (db) => {
+    const project = db.createProject("Flow", "").id;
+    // W1 is shared by all, W2 is a method cited everywhere, W3 by too few, W4 already listed.
+    const remote = [raw(1, { cited_by_count: 5000, referenced_works: ["https://openalex.org/W4"] }), raw(2, { cited_by_count: 200000 }), raw(3)];
+    const { oa, requests } = provider(db, remote);
+    const ids = [10, 11, 12, 13].map((n) => db.upsert(fromOpenAlex(raw(n, {
+      referenced_works: ["W1", "W2", "W4", ...(n < 12 ? ["W3"] : [])].map((id) => `https://openalex.org/${id}`),
+    }))).work.id);
+    ids.push(db.upsert(fromOpenAlex(raw(4))).work.id);
+    const links = new Links(db, oa, new StubLinked(db));
+    const result = await links.outside(project, ids);
+    expect(result.works.map((w) => w.openalex)).toEqual(["W1", "W2"]);
+    expect(result.cited[result.works[0].id]).toBe(4);
+    expect(result.works[0].state.screening).toBe("pending");
+    // Citations run both ways: four papers cite W1, and W1 cites the listed W4.
+    expect(result.edges.filter((edge) => edge.target === result.works[0].id).length).toBe(4);
+    expect(result.edges).toContainEqual({ source: result.works[0].id, target: ids[4] });
+    expect(requests.length).toBe(1);
+    expect(requests[0]).not.toContain("W3");
+    // Nothing joined the project, and a second look needs no call.
+    expect(db.db.prepare("SELECT count(*) AS n FROM project_works WHERE project_id=?").get(project)).toEqual({ n: 0 });
+    await links.outside(project, ids);
+    expect(requests.length).toBe(1);
+    // An excluded work stays away; a listed one is no longer outside.
+    db.mutate(project, [result.works[1].id], { screening: "excluded" });
+    expect((await links.outside(project, ids)).works.map((w) => w.openalex)).toEqual(["W1"]);
+    expect((await links.outside(project, [...ids, result.works[0].id])).works).toEqual([]);
+  });
+});
+
+test("the flow view still shows stored works when OpenAlex cannot be reached", async () => {
+  await withDb(async (db) => {
+    const project = db.createProject("Offline", "").id;
+    const known = db.upsert(fromOpenAlex(raw(1))).work.id;
+    const ids = [10, 11, 12].map((n) => db.upsert(fromOpenAlex(raw(n, { referenced_works: ["https://openalex.org/W1", "https://openalex.org/W2"] }))).work.id);
+    const oa = new OpenAlex(db, () => undefined, async () => { throw new Error("offline"); });
+    const result = await new Links(db, oa, new StubLinked(db)).outside(project, ids);
+    expect(result.works.map((w) => w.id)).toEqual([known]);
+    expect(result.notices[0]).toContain("1편");
+  });
 });
