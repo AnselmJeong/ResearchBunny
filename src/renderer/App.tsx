@@ -44,7 +44,7 @@ import {
   Trash2,
   Upload,
   X,
-  Calendar,
+  Route,
   Leaf,
   Tags,
   Archive,
@@ -57,6 +57,7 @@ import {
 import type {
   Snapshot,
   ListResult,
+  OutsideWorks,
   WorkView,
   Filters as FilterValues,
   DiscoveryMode,
@@ -609,6 +610,24 @@ export function App() {
     () => (list.context || []).map((work) => work.id),
     [list.context],
   );
+  // The flow view also asks for the works its papers rest on and the scope lacks. The last answer
+  // stays while a refresh of the same scope loads, so saving one paper does not blink the rest away.
+  const outsideScope = JSON.stringify([projectId, scope, scopeId]);
+  const [outsideAnswer, setOutsideAnswer] = useState<{ scope: string; result: OutsideWorks } | null>(null);
+  const [outsideLoading, setOutsideLoading] = useState(false);
+  const outside = outsideAnswer?.scope === outsideScope ? outsideAnswer.result : null;
+  // Selected in the flow view, papers from outside the archive are there to be added, not taken out.
+  const savesOutside = !!outside?.works.some((work) => work.state.screening !== "included" && selected.includes(work.id));
+  useEffect(() => {
+    if (view !== "timeline" || !list.graph || !list.ids.length) return;
+    let valid = true;
+    setOutsideLoading(true);
+    void window.bunny.flowOutside({ projectId, ids: [...listMembers(list)].slice(0, 20000) })
+      .then((result) => { if (valid) setOutsideAnswer({ scope: outsideScope, result }); })
+      .catch((error) => { if (valid) onError(error); })
+      .finally(() => { if (valid) setOutsideLoading(false); });
+    return () => { valid = false; };
+  }, [view, list, projectId, outsideScope, onError]);
   // A graph scope whose papers are all unlinked still shows the graph and why it is empty.
   const graphScope = graphView && list.total > 0;
   const selectedIds = useMemo(() => new Set(selected), [selected]);
@@ -1500,7 +1519,7 @@ export function App() {
                       [
                         { key: "list", icon: List, label: "목록" },
                         { key: "graph", icon: Network, label: "그래프" },
-                        { key: "timeline", icon: Calendar, label: "연도" },
+                        { key: "timeline", icon: Route, label: "흐름" },
                       ] as const
                     ).map(({ key, icon: Icon, label }) => (
                       <button
@@ -1857,7 +1876,7 @@ export function App() {
                       폴더로 보내기…
                     </button>
                   )}
-                  {archiveScope ? (
+                  {archiveScope && !savesOutside ? (
                     <button
                       disabled={busy || !selected.length}
                       data-help="선택한 문헌을 아카이브에서 빼 검토 대기함으로 돌려보냅니다. 논문·PDF·메모는 그대로이고 상단 되돌리기로 복원할 수 있습니다."
@@ -2500,6 +2519,8 @@ export function App() {
                       onInspect={inspect}
                       onSelection={setSelected}
                       timeline={view === "timeline"}
+                      outside={outside}
+                      outsideLoading={outsideLoading}
                       positions={positions}
                       onPositions={setPositions}
                     />

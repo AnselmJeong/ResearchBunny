@@ -811,6 +811,22 @@ export class Library {
       .all(JSON.stringify(ids)) as { source: string; target: string }[];
   }
   /**
+   * Works at least `atLeast(papers with a reference list)` of `ids` cite and that are not among them,
+   * most cited first. `workId` is null for one this library has never stored.
+   */
+  sharedReferences(ids: string[], atLeast: (papers: number) => number, limit: number): { ref: string; workId: string | null; citers: number }[] {
+    const listed = JSON.stringify(ids);
+    const { n } = this.db
+      .prepare("SELECT count(*) AS n FROM (SELECT DISTINCT value AS id FROM json_each(?)) s WHERE EXISTS(SELECT 1 FROM citations c WHERE c.citing_id=s.id)")
+      .get(listed) as { n: number };
+    if (!n) return [];
+    return this.db
+      .prepare(
+        "WITH listed(id) AS MATERIALIZED (SELECT DISTINCT value FROM json_each(?)),shared(ref,citers) AS MATERIALIZED (SELECT c.cited_external,count(DISTINCT c.citing_id) FROM listed s CROSS JOIN citations c ON c.citing_id=s.id GROUP BY c.cited_external HAVING count(DISTINCT c.citing_id)>=?) SELECT s.ref AS ref,i.work_id AS workId,s.citers AS citers FROM shared s LEFT JOIN identifiers i ON i.provider='openalex' AND i.value=s.ref WHERE i.work_id IS NULL OR i.work_id NOT IN listed ORDER BY s.citers DESC,s.ref LIMIT ?",
+      )
+      .all(listed, atLeast(n), limit) as { ref: string; workId: string | null; citers: number }[];
+  }
+  /**
    * Links no citation records between `ids`: shared references over each
    * paper's full reference list, and nearest neighbours by the shelf's
    * embeddings under `model` (papers without one get no semantic links).

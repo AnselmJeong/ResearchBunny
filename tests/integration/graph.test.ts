@@ -1,4 +1,6 @@
 import { citationWarnings, citationNodeDiameter, couplingLinks, graphNodeIds, graphSearch, incomingCitationCounts, pageRank, rankNodeDiameter, resultWindow, semanticLinks, GRAPH_LIMIT } from "../../src/shared/graph";
+import { analyzeFlow, LEAF_CAP, rootScore, rootThreshold } from "../../src/shared/flow";
+import { flowLayout, flowViewport, laneOrder, visibleYears } from "../../src/renderer/components/flowLayout";
 import { louvain, summarizeClusters } from "../../src/shared/communities";
 import { labelGeometry, labelWidth, pickLabels, refreshLabels, LABEL_FONT_PX } from "../../src/renderer/components/graphLabels";
 import { restoreNavigation } from "../../src/shared/navigation";
@@ -135,20 +137,22 @@ test("timeline round trip restores network coordinates, including a prior drag",
       b: { x: 260, y: 30 },
       c: { x: 420, y: 280 },
     };
-    placeGraph(cy, works, false, null, saved);
+    const lanes = flowLayout(works, [], [], []).positions;
+    placeGraph(cy, works, null, null, saved);
     cy.getElementById("b").position({ x: 350, y: 60 });
     const dragged = capturePositions(cy);
-    placeGraph(cy, works, true, false, dragged);
-    expect(cy.getElementById("a").position().x).toBe(
-      cy.getElementById("c").position().x,
-    );
+    placeGraph(cy, works, lanes, false, dragged);
+    // a and c are of one year, b of another: their columns do not mix.
+    const x = (id: string) => cy.getElementById(id).position().x;
+    expect(Math.sign(x("a") - x("b"))).toBe(Math.sign(x("c") - x("b")));
+    expect(Math.abs(x("a") - x("c"))).toBeLessThanOrEqual(62);
     expect(capturePositions(cy)).not.toEqual(dragged);
-    placeGraph(cy, works, false, true, dragged);
+    placeGraph(cy, works, null, true, dragged);
     expect(capturePositions(cy)).toEqual(dragged);
     // Entering timeline first must compute a network instead of reusing its rows.
-    placeGraph(cy, works, true, null, {});
+    placeGraph(cy, works, lanes, null, {});
     const timeline = capturePositions(cy);
-    placeGraph(cy, works, false, true, {});
+    placeGraph(cy, works, null, true, {});
     expect(capturePositions(cy)).not.toEqual(timeline);
   } finally {
     cy.destroy();
@@ -431,12 +435,14 @@ test("laying out the timeline never rewrites the saved network positions it was 
       { data: { id: "a" }, position: saved.a },
       { data: { id: "b" }, position: saved.b },
     ]);
-    // A fresh graph opened in the year view moves the nodes into year lanes.
-    placeGraph(cy, [{ id: "a", year: 2020 }, { id: "b", year: 2021 }], true, null, saved);
-    expect(cy.$id("b").position()).toEqual({ x: 170, y: 0 });
+    // A fresh graph opened in the flow view moves the nodes into year columns.
+    const flow = flowLayout([{ id: "a", year: 2020 }, { id: "b", year: 2021 }], [], [], []).positions;
+    placeGraph(cy, [{ id: "a" }, { id: "b" }], flow, null, saved);
+    expect(cy.$id("b").position()).toEqual(flow.b);
+    expect(flow.b.x).toBeGreaterThan(flow.a.x);
     expect(saved).toEqual(snapshot);
     // Returning to the network view restores the untouched coordinates.
-    placeGraph(cy, [{ id: "a", year: 2020 }, { id: "b", year: 2021 }], false, true, saved);
+    placeGraph(cy, [{ id: "a" }, { id: "b" }], null, true, saved);
     expect(capturePositions(cy)).toEqual(snapshot);
   } finally {
     cy.destroy();
@@ -564,7 +570,7 @@ test("a paper that joins an arranged graph is fitted in without moving the other
   try {
     reconcileGraph(cy, [...definitions, { data: { id: "ab", source: "a", target: "b" } }, { data: { id: "cb", source: "c", target: "b" } }]);
     const arranged = { a: { x: 20, y: 320 }, b: { x: 260, y: 30 } };
-    placeGraph(cy, works, false, false, arranged);
+    placeGraph(cy, works, null, false, arranged);
     const after = capturePositions(cy);
     expect(after.a).toEqual(arranged.a);
     expect(after.b).toEqual(arranged.b);
@@ -572,11 +578,149 @@ test("a paper that joins an arranged graph is fitted in without moving the other
     // The newcomer lands by the paper it links to, not at the far side of the layout.
     expect(Math.hypot(after.c.x - arranged.b.x, after.c.y - arranged.b.y)).toBeLessThan(400);
     // With too little placed to anchor on, or on a reset, the whole graph is laid out.
-    placeGraph(cy, works, false, false, { a: arranged.a });
+    placeGraph(cy, works, null, false, { a: arranged.a });
     expect(capturePositions(cy).a).not.toEqual(arranged.a);
-    placeGraph(cy, works, false, false, arranged, true);
+    placeGraph(cy, works, null, false, arranged, true);
     expect(capturePositions(cy).b).not.toEqual(arranged.b);
   } finally {
     cy.destroy();
   }
+});
+
+/** Two founding papers, a bridge everything recent goes through, and a recent front. */
+const field = {
+  works: [
+    { id: "origin", year: 1999, citations: 900 },
+    { id: "second", year: 2001, citations: 700 },
+    { id: "bridge", year: 2012, citations: 300 },
+    { id: "middle", year: 2016, citations: 200 },
+    ...[1, 2, 3, 4].map((n) => ({ id: `new${n}`, year: 2024, citations: n })),
+    { id: "forgotten", year: 2003, citations: 1 },
+  ],
+  edges: [
+    ["bridge", "origin"], ["bridge", "second"], ["middle", "bridge"], ["middle", "origin"], ["middle", "second"],
+    ["new1", "middle"], ["new2", "middle"], ["new3", "middle"], ["new4", "bridge"], ["new4", "second"],
+    ["new1", "origin"], ["forgotten", "origin"], ["forgotten", "second"],
+  ].map(([source, target]) => ({ source, target })),
+};
+
+test("the flow finds roots, trunk and recent leaves, and a main path from oldest to newest", () => {
+  const { roles, path } = analyzeFlow(field.works, field.edges);
+  expect(roles.get("origin")).toBe("root");
+  expect(roles.get("second")).toBe("root");
+  expect(roles.get("bridge")).toBe("trunk");
+  expect(roles.get("middle")).toBe("trunk");
+  expect(roles.get("new1")).toBe("leaf");
+  // Nobody here cites it, but it is no front: it came out decades before the newest paper.
+  expect(roles.has("forgotten")).toBe(false);
+  expect(path.slice(1, 3)).toEqual(["bridge", "middle"]);
+  const years = path.map((id) => field.works.find((work) => work.id === id)!.year);
+  expect(years).toEqual([...years].sort((a, b) => a - b));
+  for (let i = 1; i < path.length; i++)
+    expect(field.edges).toContainEqual({ source: path[i], target: path[i - 1] });
+});
+
+test("a citation loop or a reversed year costs one link, never the founding paper", () => {
+  const broken = [
+    ...field.edges,
+    { source: "origin", target: "bridge" },
+    { source: "origin", target: "second" },
+    { source: "new2", target: "new3" },
+    { source: "new3", target: "new2" },
+    { source: "new1", target: "new1" },
+    { source: "new1", target: "elsewhere" },
+  ];
+  const { roles, path } = analyzeFlow(field.works, broken);
+  expect(roles.get("origin")).toBe("root");
+  expect(path[0]).toMatch(/origin|second/);
+  expect(new Set(path).size).toBe(path.length);
+  // Unknown years cannot say which way is wrong, so only the loop itself is cut.
+  const undated = analyzeFlow([{ id: "a", year: null }, { id: "b", year: null }, { id: "c", year: null }], [
+    { source: "a", target: "b" }, { source: "b", target: "c" }, { source: "c", target: "a" },
+  ]);
+  expect(undated.path.length).toBe(3);
+  expect(analyzeFlow(field.works, [])).toEqual({ roles: new Map(), path: [] });
+});
+
+test("roots favour a field's own papers over methods cited everywhere, but not obscure ones", () => {
+  expect(rootScore(20, 7000)).toBeGreaterThan(rootScore(25, 140000));
+  expect(rootScore(4, 5)).toBe(rootScore(4, 200));
+  expect(rootThreshold(20)).toBe(3);
+  expect(rootThreshold(100)).toBe(5);
+  expect(rootThreshold(5000)).toBe(10);
+});
+
+test("a dense thousand-paper field is analysed quickly without overflowing route counts", () => {
+  const works = Array.from({ length: 1000 }, (_, i) => ({ id: `w${i}`, year: 1980 + Math.floor(i / 22), citations: 100 }));
+  const edges = works.flatMap((work, i) => Array.from({ length: 40 }, (_, k) => ({ source: work.id, target: `w${(i * 7919 + k * 104729) % Math.max(1, i)}` })));
+  const start = performance.now();
+  const { roles, path } = analyzeFlow(works, edges);
+  expect(performance.now() - start).toBeLessThan(1500);
+  expect(path.length).toBeGreaterThan(5);
+  expect([...roles.values()].filter((role) => role === "leaf").length).toBeLessThanOrEqual(LEAF_CAP);
+  expect([...roles.values()]).toContain("trunk");
+});
+
+test("flow lanes keep years in order, clusters apart and papers off each other", () => {
+  const works = Array.from({ length: 60 }, (_, i) => ({ id: `p${i}`, year: i === 59 ? null : 2000 + (i % 6) * (i % 6) }));
+  const cluster = (id: number, ids: string[]) => ({ id, ids, label: `c${id}`, keywords: [], years: null, topic: null, group: null, top: [] });
+  const clusters = [
+    cluster(0, works.slice(0, 30).map((work) => work.id)),
+    cluster(1, works.slice(30, 50).map((work) => work.id)),
+    cluster(2, ["p50", "p51"]),
+  ];
+  const { positions, lanes, years } = flowLayout(works, clusters, [], ["p6"]);
+  expect(Object.keys(positions).length).toBe(60);
+  expect(lanes.map((lane) => [lane.label, lane.count])).toEqual([["c0", 30], ["c1", 20], ["그 밖", 10]]);
+  expect(years.at(-1)!.year).toBeNull();
+  expect(years.map((entry) => entry.x)).toEqual([...years].map((entry) => entry.x).sort((a, b) => a - b));
+  for (const lane of lanes.slice(1)) expect(lane.top).toBeGreaterThan(lanes[lanes.indexOf(lane) - 1].bottom);
+  for (const id of clusters[1].ids) {
+    expect(positions[id].y).toBeGreaterThan(lanes[1].top);
+    expect(positions[id].y).toBeLessThan(lanes[1].bottom);
+  }
+  const placed = Object.values(positions);
+  for (let i = 0; i < placed.length; i++)
+    for (let j = i + 1; j < placed.length; j++)
+      expect(Math.hypot(placed[i].x - placed[j].x, placed[i].y - placed[j].y)).toBeGreaterThan(48);
+  // An emphasised paper sits on a middle row of its lane.
+  expect(Math.abs(positions.p6.y - (lanes[0].top + lanes[0].bottom) / 2)).toBeLessThanOrEqual(30);
+});
+
+test("lanes that cite each other sit together, and year labels thin out when zoomed out", () => {
+  const weights: Record<string, number> = { "0:3": 9, "1:3": 5, "1:2": 4 };
+  expect(laneOrder([0, 1, 2, 3], (a, b) => weights[a < b ? `${a}:${b}` : `${b}:${a}`] ?? 0)).toEqual([0, 3, 1, 2]);
+  const years = Array.from({ length: 30 }, (_, i) => ({ year: 1990 + i, x: i * 100 }));
+  expect(visibleYears(years, 1).length).toBe(30);
+  const few = visibleYears(years, 0.12);
+  expect(few.length).toBeLessThan(12);
+  expect([few[0].year, few.at(-1)!.year]).toEqual([1990, 2019]);
+});
+
+test("a graph refresh updates flow roles and main path on nodes and links already drawn", () => {
+  const cy = cytoscape({ headless: true });
+  try {
+    const nodes = [{ data: { id: "a" }, classes: "role-leaf outside" }, { data: { id: "b" } }];
+    reconcileGraph(cy, [...nodes, { data: { id: "a-b", source: "a", target: "b" }, classes: "flow-path" }]);
+    cy.$id("a").addClass("found");
+    reconcileGraph(cy, [{ data: { id: "a" }, classes: "role-trunk saved" }, nodes[1], { data: { id: "a-b", source: "a", target: "b" }, classes: "" }]);
+    expect(cy.$id("a").classes().sort()).toEqual(["found", "role-trunk", "saved"]);
+    expect(cy.$id("a-b").hasClass("flow-path")).toBe(false);
+  } finally {
+    cy.destroy();
+  }
+});
+
+test("the flow view fits every paper beside the lane names and below the years", () => {
+  const positions = { a: { x: 0, y: 0 }, b: { x: 2000, y: 400 } };
+  const { zoom, pan } = flowViewport(positions, { width: 1000, height: 400 })!;
+  for (const point of Object.values(positions)) {
+    const x = point.x * zoom + pan.x, y = point.y * zoom + pan.y;
+    expect(x).toBeGreaterThan(180);
+    expect(x).toBeLessThan(1000);
+    expect(y).toBeGreaterThan(30);
+    expect(y).toBeLessThan(400);
+  }
+  expect(flowViewport({}, { width: 1000, height: 400 })).toBeNull();
+  expect(flowViewport(positions, { width: 0, height: 0 })).toBeNull();
 });

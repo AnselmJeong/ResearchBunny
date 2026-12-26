@@ -5,11 +5,13 @@ import {
   AppError,
   type LinkGroup,
   type LinkedWork,
+  type OutsideWorks,
   type Work,
   type WorkLinks,
 } from "../../shared/types";
 import { pmidOf } from "../../shared/domain";
 import type { Input } from "../../shared/contracts";
+import { OUTSIDE_CAP, rootScore, rootThreshold } from "../../shared/flow";
 
 /** Shelf papers like this one, from local embeddings. No API call. */
 export interface SimilarSource {
@@ -19,6 +21,8 @@ export interface SimilarSource {
 const CITING_PAGE = "50";
 const PUBMED_SIZE = 20;
 const SHELF_SIZE = 10;
+/** Shared references weighed before the best are kept: three times what is drawn, one OpenAlex call when all are new. */
+const OUTSIDE_POOL = OUTSIDE_CAP * 3;
 const chunks = <T>(items: T[], size: number): T[][] =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 const message = (error: unknown) => (error instanceof Error ? error.message : "조회하지 못했습니다.");
@@ -159,6 +163,39 @@ export class Links {
         ? "제공처가 이 논문의 관련 논문을 알려 주지 않았습니다."
         : "식별자가 없어 관련 논문을 조회할 수 없습니다. 서지정보 수정에서 DOI를 넣으면 조회할 수 있습니다.");
     return groups;
+  }
+  /**
+   * The works a set of papers rests on and does not hold, for the flow view. Those already
+   * stored are shown even when OpenAlex cannot be reached for the rest. Papers the user
+   * excluded or trashed in this project stay away.
+   */
+  async outside(projectId: string, ids: string[], signal: AbortSignal = AbortSignal.timeout(60000)): Promise<OutsideWorks> {
+    const notices: string[] = [];
+    const shared = this.db.sharedReferences(ids, rootThreshold, OUTSIDE_POOL);
+    const missing = shared.filter((entry) => !entry.workId).map((entry) => entry.ref);
+    if (missing.length)
+      try {
+        await this.resolve("openalex", missing, signal);
+      } catch (error) {
+        notices.push(`범위 밖 핵심 문헌 ${missing.length}편의 서지를 OpenAlex에서 가져오지 못했습니다 · ${message(error)}`);
+      }
+    const own = new Set(ids);
+    const cited = new Map<string, number>();
+    for (const { ref, workId, citers } of shared) {
+      const id = workId ?? this.db.findIdentifier("openalex", ref);
+      if (id && !own.has(id)) cited.set(id, Math.max(citers, cited.get(id) ?? 0));
+    }
+    const works = this.db.views(projectId, [...cited.keys()])
+      .filter((w) => w.state.screening !== "excluded" && w.state.screening !== "trash")
+      .sort((a, b) => rootScore(cited.get(b.id)!, b.citations) - rootScore(cited.get(a.id)!, a.citations) || a.id.localeCompare(b.id))
+      .slice(0, OUTSIDE_CAP);
+    const chosen = new Set(works.map((w) => w.id));
+    return {
+      works,
+      cited: Object.fromEntries(works.map((w) => [w.id, cited.get(w.id)!])),
+      edges: chosen.size ? this.db.edges([...own, ...chosen]).filter((edge) => chosen.has(edge.source) || chosen.has(edge.target)) : [],
+      notices,
+    };
   }
   /** Local works for OpenAlex ids or PMIDs; the ones not stored yet are fetched 100 per call. */
   private async resolve(provider: "openalex" | "pmid", values: string[], signal: AbortSignal, found?: (id: string, value: string) => void): Promise<string[]> {

@@ -452,6 +452,15 @@ export interface InferredLink {
   weight: number;
   shared?: number;
 }
+/** Works many papers of a list cite that the list does not hold, for the flow view. */
+export interface OutsideWorks {
+  works: WorkView[];
+  /** How many of the list's papers cite each one. */
+  cited: Record<string, number>;
+  /** Citations to and from them, among themselves and with the list. */
+  edges: { source: string; target: string }[];
+  notices: string[];
+}
 export interface ListResult {
   works: WorkView[];
   context?: WorkView[];

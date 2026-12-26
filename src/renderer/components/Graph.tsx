@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo, type RefObject } from "react";
 import cytoscape, { type Core, type ElementDefinition, type NodeSingular } from "cytoscape";
 import { Focus, ZoomIn, ZoomOut, Waypoints, RotateCcw, Search, ChevronUp, ChevronDown } from "lucide-react";
-import type { WorkView, ArchiveTopic, InferredLink } from "../../shared/types";
+import type { WorkView, ArchiveTopic, InferredLink, OutsideWorks } from "../../shared/types";
 import { archiveNodeColor, subfolderColors, yearColor, TOPIC_COLORS, UNCLASSIFIED_COLOR, YEAR_RAMP } from "../../shared/classification";
 import { louvain, summarizeClusters, type ClusterSummary } from "../../shared/communities";
 import { citationWarnings, citationNodeDiameter, incomingCitationCounts, graphSearch, pageRank, rankNodeDiameter, GRAPH_LIMIT } from "../../shared/graph";
 import { similarityEdges } from "../../shared/domain";
+import { analyzeFlow, type FlowRole } from "../../shared/flow";
 import {
   capturePositions,
   reconcileGraph,
   placeGraph,
+  fitFlow,
+  refitFlow,
   individualNodeDragging,
 } from "./graphLayout";
 import { labelGeometry, refreshLabels } from "./graphLabels";
+import { flowLayout, visibleYears, type FlowLayout } from "./flowLayout";
 
 /** Long enough that sweeping the pointer across a dense graph does not flash every neighbourhood. */
 const HOVER_DELAY_MS = 180;
@@ -27,6 +31,19 @@ const SCREENING_LABEL: Record<WorkView["state"]["screening"], string> = {
   excluded: "제외 문헌",
   trash: "휴지통 문헌",
 };
+
+const ROLE_LABEL: Record<FlowRole, string> = { root: "뿌리", trunk: "줄기", leaf: "잎" };
+const ROLE_HELP: Record<FlowRole, string> = {
+  root: "여기 논문이 많이 인용하면서, 스스로는 여기 논문에 거의 기대지 않는 문헌입니다. 어디서나 인용되는 방법론 논문은 순위를 낮춥니다.",
+  trunk: "잎에서 뿌리로 가는 인용 경로가 가장 많이 지나는 문헌입니다.",
+  leaf: "최근 6년 안에 나왔고 여기서는 아직 인용되지 않았으며, 인용을 따라가면 여러 뿌리에 닿는 문헌입니다.",
+};
+const NO_OUTSIDE: OutsideWorks["works"] = [];
+/** What a paper outside the scope is to the user. */
+const outsideStatus = (work: WorkView) =>
+  work.state.screening === "included" ? "아카이브에 있음 · 현재 범위 밖"
+    : work.shelf ? "서고에 있음 · 현재 범위 밖"
+      : "가지고 있지 않은 문헌";
 
 function authorLine(authors: string[]): string {
   if (!authors.length) return "저자 미상";
@@ -111,15 +128,76 @@ function GraphTooltip({ work, hover, area, status, place, inGraph, rank, cluster
   );
 }
 
+/** Years along the top and cluster names at the left, following the canvas without redrawing the graph. */
+function FlowAxes({ instance, follow, layout, clusters, colored, pinned, title, onHover, onPin }: {
+  instance: RefObject<Core | null>;
+  follow: RefObject<(() => void) | null>;
+  layout: FlowLayout;
+  clusters: ClusterSummary[];
+  colored: boolean;
+  pinned: number | null;
+  title: (id: string) => string | undefined;
+  onHover: (id: number | null) => void;
+  onPin: (id: number) => void;
+}) {
+  const [{ zoom, x, y }, setViewport] = useState({ zoom: 1, x: 0, y: 0 });
+  useEffect(() => {
+    const read = () => {
+      const core = instance.current;
+      if (!core) return;
+      const zoom = core.zoom(), { x, y } = core.pan();
+      setViewport((current) => current.zoom === zoom && current.x === x && current.y === y ? current : { zoom, x, y });
+    };
+    follow.current = read;
+    read();
+    return () => { follow.current = null; };
+  }, [instance, follow]);
+  return (
+    <div className="flow-axes">
+      {layout.lanes.map((lane) => (
+        <i key={`line-${lane.cluster}`} className="flow-lane-line" style={{ top: y + (lane.bottom + 10) * zoom }} />
+      ))}
+      <div className="flow-years">
+        {visibleYears(layout.years, zoom).map((entry) => (
+          <span key={entry.year ?? "unknown"} style={{ left: x + entry.x * zoom }}>{entry.year ?? "연도 미상"}</span>
+        ))}
+      </div>
+      {layout.lanes.map((lane) => {
+        const index = clusters.findIndex((item) => item.id === lane.cluster);
+        const cluster = clusters[index];
+        const top = y + ((lane.top + lane.bottom) / 2) * zoom;
+        const name = <>
+          {colored && <i className="topic-swatch" style={{ backgroundColor: TOPIC_COLORS[index] ?? UNCLASSIFIED_COLOR }} />}
+          <span>{lane.label}</span><small>{lane.count}편</small>
+        </>;
+        return cluster ? (
+          <button
+            key={lane.cluster}
+            className="flow-lane"
+            style={{ top }}
+            aria-pressed={pinned === cluster.id}
+            title={clusterHelp(cluster, title)}
+            onMouseEnter={() => onHover(cluster.id)}
+            onMouseLeave={() => onHover(null)}
+            onClick={() => onPin(cluster.id)}
+          >
+            {name}
+          </button>
+        ) : <span key="rest" className="flow-lane" style={{ top }}>{name}</span>;
+      })}
+    </div>
+  );
+}
+
 export function Graph({
-  works,
+  works: listed,
   topics,
   subfolders,
   resultTotal,
   connected,
   skippedLinks,
   contextIds,
-  edges,
+  edges: listedEdges,
   links,
   selected,
   seeds,
@@ -127,6 +205,8 @@ export function Graph({
   onInspect,
   onSelection,
   timeline,
+  outside,
+  outsideLoading,
   positions,
   onPositions,
 }: {
@@ -147,7 +227,11 @@ export function Graph({
   inspectId: string | null;
   onInspect: (id: string) => void;
   onSelection: (ids: string[]) => void;
+  /** The flow view: years across, clusters down. */
   timeline: boolean;
+  /** Works the papers here cite and the scope lacks, for the flow view. */
+  outside?: OutsideWorks | null;
+  outsideLoading?: boolean;
   positions: Record<string, { x: number; y: number }>;
   onPositions: (positions: Record<string, { x: number; y: number }>) => void;
 }) {
@@ -173,12 +257,18 @@ export function Graph({
   const previousTimeline = useRef<boolean | null>(null);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const appliedRevision = useRef(0);
+  const appliedFlow = useRef("");
   const [neighbors, setNeighbors] = useState(false),
     [showQuestionable, setShowQuestionable] = useState(false),
     [label, setLabel] = useState(true),
-    [similarity, setSimilarity] = useState(true),
-    [coupling, setCoupling] = useState(true),
-    [semantic, setSemantic] = useState(true);
+    [similarityOn, setSimilarity] = useState(true),
+    [couplingOn, setCoupling] = useState(true),
+    [semanticOn, setSemantic] = useState(true),
+    [showOutside, setShowOutside] = useState(true);
+  // The flow view draws citations only; the other links still decide its clusters.
+  const similarity = timeline || similarityOn,
+    coupling = timeline || couplingOn,
+    semantic = timeline || semanticOn;
   // A legend row previews its cluster on hover and keeps it on click.
   const [clusterHover, setClusterHover] = useState<number | null>(null),
     [clusterPin, setClusterPin] = useState<number | null>(null);
@@ -191,6 +281,19 @@ export function Graph({
     [cursor, setCursor] = useState(-1);
   /** Cytoscape-side handlers the React effects call; set while the instance lives. */
   const graphApi = useRef<{ drawLabels: () => void; scheduleLabels: () => void; endHover: () => void } | null>(null);
+  const outsideWorks = useMemo(() => {
+    if (!timeline || !showOutside || !outside) return NO_OUTSIDE;
+    const ids = new Set(listed.map((work) => work.id));
+    return outside.works.filter((work) => !ids.has(work.id));
+  }, [timeline, showOutside, outside, listed]);
+  const outsideIds = useMemo(() => new Set(outsideWorks.map((work) => work.id)), [outsideWorks]);
+  const works = useMemo(() => outsideWorks.length ? [...listed, ...outsideWorks] : listed, [listed, outsideWorks]);
+  // Citations of outside works come first: they must not be the ones the line cap cuts.
+  const edges = useMemo(() => {
+    if (!outsideWorks.length) return listedEdges;
+    const known = new Set(listedEdges.map((edge) => `${edge.source}:${edge.target}`));
+    return [...outside!.edges.filter((edge) => !known.has(`${edge.source}:${edge.target}`)), ...listedEdges];
+  }, [listedEdges, outsideWorks, outside]);
   const visibleEdges = useMemo(() => {
     const ids = new Set(works.map((work) => work.id));
     return edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target));
@@ -273,7 +376,8 @@ export function Graph({
     const highest = Math.max(0, ...incomingCitations.values());
     return new Map(display.map((work) => [work.id, citationNodeDiameter(incomingCitations.get(work.id) ?? 0, highest)]));
   }, [ranks, sizeMode, display, incomingCitations]);
-  // Label priority: seeds, then the papers with the most drawn links, then the most cited.
+  const flow = useMemo(() => timeline ? analyzeFlow(display, trustedEdges) : null, [timeline, display, trustedEdges]);
+  // Label priority: in the flow view its main path and roles; then seeds, then the papers with the most drawn links, then the most cited.
   const labelOrder = useMemo(() => {
     const degree = new Map<string, number>();
     for (const edge of [...citationLinks, ...relatedLinks, ...couplingLinks, ...semanticLinks]) {
@@ -281,18 +385,21 @@ export function Graph({
       degree.set(edge.target, (degree.get(edge.target) || 0) + 1);
     }
     const seedIds = new Set(seeds);
+    const onPath = new Set(flow?.path);
+    const importance = (id: string) => (onPath.has(id) ? 2 : 0) + (flow?.roles.get(id) === "root" ? 3 : flow?.roles.has(id) ? 1 : 0);
     return [...display]
       .sort(
         (a, b) =>
+          importance(b.id) - importance(a.id) ||
           Number(seedIds.has(b.id)) - Number(seedIds.has(a.id)) ||
           (degree.get(b.id) || 0) - (degree.get(a.id) || 0) ||
           (b.citations || 0) - (a.citations || 0),
       )
       .map((work) => work.id);
-  }, [display, citationLinks, relatedLinks, couplingLinks, semanticLinks, seeds]);
+  }, [display, citationLinks, relatedLinks, couplingLinks, semanticLinks, seeds, flow]);
   // Clusters come from the links on screen, so switching a kind of link off can split or merge them.
   const membership = useMemo(() => {
-    if (colorBy !== "cluster") return null;
+    if (colorBy !== "cluster" && !timeline) return null;
     return louvain(display.map((work) => work.id), [
       ...citationLinks
         .filter((edge) => !warnings.has(`${edge.source}:${edge.target}`))
@@ -301,7 +408,7 @@ export function Graph({
       ...couplingLinks.map(({ source, target }) => ({ source, target, weight: CLUSTER_WEIGHT.coupling })),
       ...semanticLinks.map(({ source, target }) => ({ source, target, weight: CLUSTER_WEIGHT.semantic })),
     ]);
-  }, [colorBy, display, citationLinks, warnings, relatedLinks, couplingLinks, semanticLinks]);
+  }, [colorBy, timeline, display, citationLinks, warnings, relatedLinks, couplingLinks, semanticLinks]);
   const clusters = useMemo(() => {
     if (!membership) return null;
     const rank = new Map(labelOrder.map((id, index) => [id, index]));
@@ -322,12 +429,19 @@ export function Graph({
     const colorOf = new Map(clusters.slice(0, TOPIC_COLORS.length).map((cluster, index) => [cluster.id, TOPIC_COLORS[index] as string]));
     return new Map(display.map((work) => [work.id, colorOf.get(membership.get(work.id)!) ?? UNCLASSIFIED_COLOR]));
   }, [membership, clusters, display]);
+  const layout = useMemo(() => {
+    if (!flow || !clusters) return null;
+    const marked = [...flow.path, ...[...flow.roles.keys()].filter((id) => !flow.path.includes(id))];
+    return flowLayout(display, clusters, trustedEdges, [...marked, ...labelOrder.filter((id) => !flow.roles.has(id) && !flow.path.includes(id))]);
+  }, [flow, clusters, display, trustedEdges, labelOrder]);
   const activeCluster = membership ? clusterHover ?? clusterPin : null;
   // Matches keep the label order, so Enter visits the best-connected match first.
   const matches = useMemo(() => {
     const hits = new Set(graphSearch(display, query));
     return labelOrder.filter((id) => hits.has(id));
   }, [display, query, labelOrder]);
+  /** Set by the flow view's axes; called whenever the canvas was panned or zoomed. */
+  const followViewport = useRef<(() => void) | null>(null);
   const labelInputs = useRef({ order: labelOrder, enabled: label, matches, current: null as string | null, selected, inspectId });
   labelInputs.current = {
     order: labelOrder,
@@ -341,9 +455,10 @@ export function Graph({
   const extraCount = display.filter((work) =>
     contextIds.includes(work.id),
   ).length;
-  const resultCount = display.length - extraCount;
+  const outsideCount = display.filter((work) => outsideIds.has(work.id)).length;
+  const resultCount = display.length - extraCount - outsideCount;
   // Papers the service found linked whose only links are switched off or past the line caps here.
-  const switchedOff = works.length - display.length;
+  const switchedOff = listed.length - (display.length - outsideCount);
   const isolatedCount = connected === undefined ? 0 : resultTotal - connected;
   const visibleTopics = topics.filter(topic => display.some(work => work.state.screening === "included" && work.archiveTopicId === topic.id));
   const hasUnclassified = display.some(work => archiveNodeColor(work, topics) === UNCLASSIFIED_COLOR);
@@ -392,6 +507,14 @@ export function Graph({
           style: {
             "background-color": "#28644e",
           },
+        },
+        // The flow view's roles, by shape, so colour stays free for topics.
+        { selector: ".role-root", style: { shape: "round-diamond" } },
+        { selector: ".role-trunk", style: { shape: "round-hexagon" } },
+        { selector: ".role-leaf", style: { shape: "round-triangle" } },
+        {
+          selector: "node.outside",
+          style: { "border-style": "dashed", "border-width": 4 },
         },
         {
           selector: "node:selected",
@@ -487,13 +610,16 @@ export function Graph({
             opacity: 0.95,
           },
         },
+        // The flow view is read along its main path; the other citations are a backdrop.
+        { selector: "edge.flow-quiet", style: { width: 1.5, opacity: 0.22, "target-arrow-shape": "none", "curve-style": "haystack" } },
+        { selector: "edge.flow-path", style: { width: 8, opacity: 0.9, "target-arrow-shape": "none", "z-index": 5 } },
         // Coloured by cluster, links between clusters recede so each cluster's shape reads.
         { selector: "edge.cross", style: { opacity: 0.22 } },
         { selector: ".faded", style: { opacity: 0.12 } },
         { selector: ".cluster-dim", style: { opacity: 0.1 } },
         // A hover preview dims everything outside the hovered paper's neighbourhood, and relights dimmed neighbours.
         { selector: ".hover-dim", style: { opacity: 0.12 } },
-        { selector: ".hover-lit.faded, .hover-lit.cluster-dim, .hover-lit.cross", style: { opacity: 1 } },
+        { selector: ".hover-lit.faded, .hover-lit.cluster-dim, .hover-lit.cross, .hover-lit.flow-quiet", style: { opacity: 1 } },
       ],
     });
     cy.current = instance;
@@ -516,6 +642,9 @@ export function Graph({
         .style({ "background-color": token("--graph-seed") })
         .selector("node.color-mapped")
         .style({ "background-color": "data(mappedColor)" })
+        // A paper outside the scope is an outline: there, but not held.
+        .selector("node.outside")
+        .style({ "background-color": token("--panel"), "border-color": token("--graph-outside") })
         .selector("node:selected")
         .style({
           "border-color": token("--text"),
@@ -533,6 +662,8 @@ export function Graph({
         .style({ "line-color": token("--graph-coupling") })
         .selector("edge.semantic")
         .style({ "line-color": token("--graph-semantic") })
+        .selector("edge.flow-path")
+        .style({ "line-color": token("--graph-path") })
         .selector("edge.questionable")
         .style({
           "line-color": token("--danger"),
@@ -576,6 +707,9 @@ export function Graph({
         ],
         enabled: inputs.enabled,
       });
+      if (callbacks.current.timeline) {
+        followViewport.current?.();
+      }
       if (hoveredNode && hovered) {
         const { x, y } = hoveredNode.renderedPosition();
         const radius = hoveredNode.renderedWidth() / 2;
@@ -667,6 +801,7 @@ export function Graph({
     });
     const resize = new ResizeObserver(() => {
       instance.resize();
+      if (callbacks.current.timeline) refitFlow(instance);
       scheduleLabels();
     });
     resize.observe(host.current);
@@ -709,12 +844,21 @@ export function Graph({
       },
       position: positions[w.id],
       classes: [
+        outsideIds.has(w.id) ? "outside" : "",
+        flow?.roles.has(w.id) ? `role-${flow.roles.get(w.id)}` : "",
         seeds.includes(w.id) ? "seed" : "",
         w.state.screening === "included" ? "saved" : "",
-        colorBy === "year" || colorBy === "cluster" || (colorBy === "group" && (byFolder || w.state.screening === "included")) ? "color-mapped" : "",
+        !outsideIds.has(w.id) && (colorBy === "year" || colorBy === "cluster" || (colorBy === "group" && (byFolder || w.state.screening === "included"))) ? "color-mapped" : "",
       ].join(" "),
     }));
-    for (const edge of citationLinks)
+    // Each step of the main path is a citation: the newer paper cites the one before it.
+    const steps = new Set(flow?.path.slice(1).map((id, index) => `${id}:${flow.path[index]}`));
+    const drawn = new Set(citationLinks.map((edge) => `${edge.source}:${edge.target}`));
+    const lines = [
+      ...citationLinks,
+      ...[...steps].filter((step) => !drawn.has(step)).map((step) => ({ source: step.slice(0, step.indexOf(":")), target: step.slice(step.indexOf(":") + 1) })),
+    ];
+    for (const edge of lines)
       definitions.push({
         data: {
           id: edge.source + "-" + edge.target,
@@ -723,14 +867,14 @@ export function Graph({
         },
         classes: warnings.has(`${edge.source}:${edge.target}`)
           ? "questionable"
-          : "",
+          : !flow ? "" : steps.has(`${edge.source}:${edge.target}`) ? "flow-path" : "flow-quiet",
       });
-    for (const edge of relatedLinks)
+    if (!flow) for (const edge of relatedLinks)
       definitions.push({
         data: { id: `similarity-${edge.source}-${edge.target}`, ...edge },
         classes: "similarity",
       });
-    for (const { kind, source, target, weight } of [...couplingLinks, ...semanticLinks])
+    if (!flow) for (const { kind, source, target, weight } of [...couplingLinks, ...semanticLinks])
       definitions.push({
         data: { id: `${kind}-${source}-${target}`, source, target, weight },
         classes: kind,
@@ -746,21 +890,26 @@ export function Graph({
       .join(",");
     const modeChanged = previousTimeline.current !== timeline;
     const reset = appliedRevision.current !== layoutRevision;
+    // A refresh computes the same flow coordinates again; dragged papers then stay where they are.
+    const flowKey = layout ? JSON.stringify(layout.positions) : "";
+    const moved = appliedFlow.current !== flowKey;
     reconcileGraph(instance, definitions);
-    if (modeChanged || oldIds !== newIds || reset) {
+    if (modeChanged || oldIds !== newIds || reset || (timeline && moved)) {
       placeGraph(
         instance,
         display,
-        timeline,
+        layout?.positions ?? null,
         previousTimeline.current,
         callbacks.current.positions,
         reset,
+        modeChanged || oldIds !== newIds || reset,
       );
       // Keep coordinates of papers a toggle hid, so showing them again needs no new layout.
       if (!timeline)
         callbacks.current.onPositions({ ...callbacks.current.positions, ...capturePositions(instance) });
       previousTimeline.current = timeline;
       appliedRevision.current = layoutRevision;
+      appliedFlow.current = flowKey;
     }
     for (const id of selected) instance.getElementById(id).select();
     syncing.current = false;
@@ -777,6 +926,9 @@ export function Graph({
     diameters,
     seeds,
     timeline,
+    flow,
+    layout,
+    outsideIds,
     layoutRevision,
     topics,
     colorBy,
@@ -834,7 +986,7 @@ export function Graph({
       if (!membership) return;
       instance.edges().forEach((edge) => {
         const from = membership.get(edge.source().id()), to = membership.get(edge.target().id());
-        if (from !== to) edge.addClass("cross");
+        if (from !== to && !timeline) edge.addClass("cross");
         if (activeCluster !== null && !(from === activeCluster && to === activeCluster)) edge.addClass("cluster-dim");
       });
       if (activeCluster !== null)
@@ -842,7 +994,7 @@ export function Graph({
           if (membership.get(node.id()) !== activeCluster) node.addClass("cluster-dim");
         });
     });
-  }, [membership, activeCluster, display, citationLinks, relatedLinks, couplingLinks, semanticLinks]);
+  }, [membership, activeCluster, timeline, display, citationLinks, relatedLinks, couplingLinks, semanticLinks]);
   useEffect(() => {
     graphApi.current?.scheduleLabels();
   }, [labelOrder, label, matches, cursor, selected, inspectId, neighbors, works, similarity, coupling, semantic, showQuestionable, membership, activeCluster]);
@@ -871,9 +1023,10 @@ export function Graph({
   const hoveredTopic = hovered?.state.screening === "included"
     ? topics.find((topic) => topic.id === hovered.archiveTopicId)?.name
     : undefined;
-  const years = [...new Set(display.map((w) => w.year))].sort(
-    (a, b) => (a ?? 9999) - (b ?? 9999),
-  );
+  const paperLine = (id: string) => {
+    const work = workById.get(id);
+    return work ? `${work.year ?? "연도 미상"} · ${work.authors[0]?.split(",")[0] ?? "저자 미상"} · ${work.title}` : "";
+  };
   return (
     <div className={`graph-wrap${colorByTopic ? " topic-mode" : ""}`}>
       <div ref={host} className="graph-canvas" aria-label="논문 인용 그래프" />
@@ -887,9 +1040,12 @@ export function Graph({
           cluster={membership && clusters ? clusters.find((cluster) => cluster.id === membership.get(hovered.id))?.label : undefined}
           place={hovered.shelf ? `서고 · ${hovered.shelf.folder}` : hoveredTopic ? `소주제 · ${hoveredTopic}` : null}
           status={[
+            flow?.path.includes(hovered.id) ? "주 경로" : "",
+            flow?.roles.has(hovered.id) ? ROLE_LABEL[flow.roles.get(hovered.id)!] : "",
+            outsideIds.has(hovered.id) ? `이 범위에서 ${outside?.cited[hovered.id] ?? 0}편이 인용` : "",
             contextIds.includes(hovered.id) ? "출발 문헌" : "",
             seeds.includes(hovered.id) ? "초기 seed" : "",
-            SCREENING_LABEL[hovered.state.screening],
+            outsideIds.has(hovered.id) ? outsideStatus(hovered) : SCREENING_LABEL[hovered.state.screening],
           ].filter(Boolean).join(" · ")}
         />
       )}
@@ -899,12 +1055,18 @@ export function Graph({
           <span>현재 범위 {resultTotal.toLocaleString()}편 사이에 표시할 인용·관련 연결이 없습니다. 목록 보기에서 확인하세요.</span>
         </div>
       )}
-      {timeline && (
-        <div className="year-legend">
-          {years.map((y) => (
-            <span key={y || "unknown"}>{y || "연도 미상"}</span>
-          ))}
-        </div>
+      {timeline && layout && !!display.length && (
+        <FlowAxes
+          instance={cy}
+          follow={followViewport}
+          layout={layout}
+          clusters={clusters ?? []}
+          colored={colorBy === "cluster"}
+          pinned={clusterPin}
+          title={(id) => workById.get(id)?.title}
+          onHover={setClusterHover}
+          onPin={(id) => setClusterPin((current) => current === id ? null : id)}
+        />
       )}
       <div className="graph-controls">
         <div className="graph-find" title="제목·저자·연도·학술지로 찾습니다. Enter 다음 결과, Shift+Enter 이전 결과, Esc 지우기">
@@ -958,7 +1120,7 @@ export function Graph({
         </button>
         <button
           title="전체 맞춤"
-          onClick={() => cy.current?.fit(undefined, 60)}
+          onClick={() => { if (cy.current) { if (timeline) fitFlow(cy.current); else cy.current.fit(undefined, 60); } }}
         >
           <Focus size={16} />
         </button>
@@ -984,21 +1146,27 @@ export function Graph({
           />
           주요 라벨
         </label>
-        <label>
+        {timeline && (
+          <label title="이 범위의 논문 여러 편이 함께 인용하지만 범위에는 없는 문헌을 최대 20편까지 점선 테두리로 띄웁니다. 서지는 OpenAlex에서 가져오고, 저장하기 전에는 프로젝트에 들어가지 않습니다.">
+            <input type="checkbox" checked={showOutside} onChange={(event) => setShowOutside(event.target.checked)} />
+            범위 밖 핵심 문헌{outsideLoading && !outside ? " · 찾는 중…" : ""}
+          </label>
+        )}
+        {!timeline && <label>
           <input
             type="checkbox"
             checked={similarity}
             onChange={(e) => setSimilarity(e.target.checked)}
           />
           관련 문헌 연결
-        </label>
-        {inferred.coupling.length > 0 && (
+        </label>}
+        {!timeline && inferred.coupling.length > 0 && (
           <label title="참고문헌을 3편 이상 함께 인용한 논문 쌍입니다. 범위 밖 문헌까지 전체 참고문헌으로 계산하며, 논문마다 가장 강한 3쌍까지 그립니다.">
             <input type="checkbox" checked={coupling} onChange={(event) => setCoupling(event.target.checked)} />
             서지결합
           </label>
         )}
-        {inferred.semantic.length > 0 && (
+        {!timeline && inferred.semantic.length > 0 && (
           <label title="서고 임베딩이 가까운 논문 쌍입니다. 이 범위의 모든 쌍 가운데 유사도 상위 10%만, 논문마다 가장 가까운 2쌍까지 그립니다.">
             <input type="checkbox" checked={semantic} onChange={(event) => setSemantic(event.target.checked)} />
             의미 유사
@@ -1032,6 +1200,38 @@ export function Graph({
           </label>
         )}
       </div>
+      <div className="graph-notes">
+      {flow && flow.path.length > 1 && (
+        <details className="graph-warnings flow-list">
+          <summary>주 경로 {flow.path.length}편{outsideCount > 0 ? ` · 범위 밖 핵심 문헌 ${outsideCount}편` : ""}</summary>
+          <p>
+            이 범위의 인용 경로가 가장 많이 지나는 한 줄기입니다. 인용 기록만으로 계산한 참고용이며,
+            범위의 논문이 달라지면 경로도 달라집니다.
+          </p>
+          <ol>
+            {flow.path.map((id) => (
+              <li key={id}>
+                <button className="text-button" onClick={() => onInspect(id)}>{paperLine(id)}</button>
+                {outsideIds.has(id) && <small> 범위 밖</small>}
+              </li>
+            ))}
+          </ol>
+          {outsideCount > 0 && <>
+            <div className="flow-list-head">
+              <strong>범위 밖 핵심 문헌</strong>
+              <button className="text-button" onClick={() => onSelection([...new Set([...selected, ...outsideWorks.map((work) => work.id)])])}>모두 선택</button>
+            </div>
+            <ul>
+              {outsideWorks.filter((work) => workById.has(work.id)).map((work) => (
+                <li key={work.id}>
+                  <button className="text-button" onClick={() => onInspect(work.id)}>{paperLine(work.id)}</button>
+                  <small> {outside?.cited[work.id]}편이 인용 · {outsideStatus(work)}</small>
+                </li>
+              ))}
+            </ul>
+          </>}
+        </details>
+      )}
       {warnings.size > 0 && (
         <details className="graph-warnings">
           <summary>
@@ -1070,6 +1270,7 @@ export function Graph({
           </ul>
         </details>
       )}
+      </div>
       <div className="graph-legend">
         {colorByTopic && byFolder && <div className="graph-topic-legend" aria-label="하위 폴더 색상 범례">
           {folderPalette!.groups.map(group => <span key={group.path} title={group.path}>
@@ -1173,24 +1374,34 @@ export function Graph({
             휴지통 문헌
           </span>
         )}
+        {flow && <>
+          <span title="이 범위의 인용 경로가 가장 많이 지나는 한 줄기입니다."><i className="graph-edge-key path" />주 경로</span>
+          {(["root", "trunk", "leaf"] as const).map((role) => (
+            <span key={role} title={ROLE_HELP[role]}>
+              <i className={`flow-key ${role}`} />{ROLE_LABEL[role]} {[...flow.roles.values()].filter((value) => value === role).length}편
+            </span>
+          ))}
+          {outsideCount > 0 && <span><i className="graph-key outside" />범위 밖 핵심 문헌</span>}
+        </>}
+        {timeline && showOutside && outside?.notices.map((notice) => <span key={notice} className="warning-text">{notice}</span>)}
         <span>
           <i className="graph-edge-key citation" />
           인용 기록 → 인용된 문헌
         </span>
         <span title={SIZE_LEGEND[sizeMode].help}>{SIZE_LEGEND[sizeMode].text}</span>
-        {similarity && (
+        {similarity && !timeline && (
           <span>
             <i className="graph-edge-key related" />
             관련 문헌 · 방향 없음
           </span>
         )}
-        {couplingLinks.length > 0 && (
+        {!timeline && couplingLinks.length > 0 && (
           <span title="함께 인용한 참고문헌이 두 논문의 참고문헌 목록에서 차지하는 비중이 클수록 굵습니다. 인용 기록이 아니라 추정한 관계입니다.">
             <i className="graph-edge-key coupling" />
             서지결합 · 공유 참고문헌
           </span>
         )}
-        {semanticLinks.length > 0 && (
+        {!timeline && semanticLinks.length > 0 && (
           <span title="서고 임베딩(제목·초록 기준)이 가까운 논문 쌍입니다. 인용 기록이 아니라 추정한 관계입니다.">
             <i className="graph-edge-key semantic" />
             의미 유사 · 임베딩

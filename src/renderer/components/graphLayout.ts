@@ -1,4 +1,5 @@
 import type { Core, ElementDefinition, EventObject } from "cytoscape";
+import { flowViewport } from "./flowLayout";
 import {
   forceCollide,
   forceLink,
@@ -17,6 +18,12 @@ export function capturePositions(instance: Core): GraphPositions {
     instance.nodes().map((node) => [node.id(), { ...node.position() }]),
   );
 }
+
+/** Classes a definition decides; the rest (hover, search, dimming) belong to the live graph. */
+const MANAGED_CLASSES = [
+  "questionable", "seed", "saved", "color-mapped",
+  "outside", "role-root", "role-trunk", "role-leaf", "flow-quiet", "flow-path",
+];
 
 /** Keep existing node objects alive so selection/inspection cannot interrupt a drag. */
 export function reconcileGraph(
@@ -38,49 +45,46 @@ export function reconcileGraph(
         instance.add({ ...definition, position: definition.position && { ...definition.position } });
       else {
         existing.data(definition.data);
-        existing.toggleClass(
-          "questionable",
-          String(definition.classes).includes("questionable"),
-        );
-        existing.toggleClass(
-          "seed",
-          String(definition.classes).includes("seed"),
-        );
-        existing.toggleClass(
-          "saved",
-          String(definition.classes).includes("saved"),
-        );
-        existing.toggleClass("color-mapped", String(definition.classes).includes("color-mapped"));
+        const classes = new Set(String(definition.classes ?? "").split(" "));
+        for (const name of MANAGED_CLASSES) existing.toggleClass(name, classes.has(name));
       }
     }
   });
 }
 
+/** Fit the flow view beside its lane and year labels, wherever its papers were dragged to. */
+export function fitFlow(instance: Core) {
+  const viewport = flowViewport(capturePositions(instance), { width: instance.width(), height: instance.height() });
+  if (!viewport) return;
+  instance.viewport(viewport);
+  instance.scratch("flowFit", { zoom: instance.zoom(), pan: { ...instance.pan() } });
+}
+
+/** After the canvas changed size, fit again unless the user has zoomed or moved since the last fit. */
+export function refitFlow(instance: Core) {
+  const last = instance.scratch("flowFit") as { zoom: number; pan: { x: number; y: number } } | undefined;
+  const pan = instance.pan();
+  if (last && last.zoom === instance.zoom() && last.pan.x === pan.x && last.pan.y === pan.y) fitFlow(instance);
+}
+
 export function placeGraph(
   instance: Core,
-  works: { id: string; year: number | null }[],
-  timeline: boolean,
+  works: { id: string }[],
+  /** Coordinates of the flow view, or null for the network. */
+  flow: GraphPositions | null,
   previousTimeline: boolean | null,
   savedPositions: GraphPositions,
   reset = false,
+  fit = true,
 ) {
-  if (timeline) {
-    const years = [...new Set(works.map((work) => work.year))].sort(
-      (a, b) => (a ?? Infinity) - (b ?? Infinity),
-    );
-    const lanes = new Map<number | null, number>();
-    for (const work of works) {
-      const lane = lanes.get(work.year) ?? 0;
-      lanes.set(work.year, lane + 1);
-      instance.getElementById(work.id).position({
-        x: years.indexOf(work.year) * 170,
-        y: lane * 90,
-      });
-    }
-    instance.fit(undefined, 50);
+  if (flow) {
+    instance.batch(() => {
+      for (const work of works) if (flow[work.id]) instance.getElementById(work.id).position({ ...flow[work.id] });
+    });
+    if (fit) fitFlow(instance);
     return;
   }
-  // Timeline coordinates must never be treated as a saved network layout.
+  // Flow coordinates must never be treated as a saved network layout.
   if (!reset && works.every((work) => savedPositions[work.id])) {
     instance.nodes().forEach((node) => {
       node.position(savedPositions[node.id()]);

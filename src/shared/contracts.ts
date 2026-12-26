@@ -31,6 +31,7 @@ import type {
   Result,
   Work,
   LibraryState,
+  OutsideWorks,
   WorkLinks,
 } from "./types";
 const id = z.string().min(1).max(160);
@@ -505,6 +506,8 @@ export const schemas = {
     /** Related shelf papers from folders other than this paper's own. */
     otherFolders: z.boolean().default(false),
   }),
+  /** Works that many of these papers cite and the list lacks, fetched from OpenAlex when unknown. Nothing joins the project. */
+  flowOutside: z.object({ projectId: id, ids: z.array(id).min(1).max(20000) }),
   shelfFile: z.object({ fileId: id }),
   shelfResolve: z.object({ fileId: id, action: z.enum(["candidate", "doi", "keep"]), value: z.string().trim().max(1000).optional() }),
   shelfReveal: z.object({ fileId: id }),
@@ -558,7 +561,7 @@ const READ_ONLY = new Set<Command>([
   "researchView", "researchOpenOutput", "researchReveal",
   "screeningState", "screeningDraft", "evidenceTable", "exportEvidence", "scholarpenState",
   "snapshot", "projectStats", "list", "inspect", "attachments", "saveUi", "duplicates", "exportPreview", "pdfExportPreview", "pdfDownloadPreview",
-  "missingPdfs", "openChromeLogin", "shelfStatus", "shelfMovePreview", "shelfRelated", "shelfSearch", "workLinks", "shelfFile", "shelfReveal",
+  "missingPdfs", "openChromeLogin", "shelfStatus", "shelfMovePreview", "shelfRelated", "shelfSearch", "workLinks", "flowOutside", "shelfFile", "shelfReveal",
   "chooseShelfRoot", "shelfSortState", "shelfLeaves", "shelfLeafDraft", "shelfReclassState", "shelfReclassDraft",
   "passageSearch", "passageAsk", "passageAskCancel", "passageStatus", "importItems", "previewTrashDeletion", "previewBib", "seedQueries",
   "testConnection", "openExternal",
@@ -724,6 +727,7 @@ export interface Outputs {
   passageAsk: PassageAnswer;
   passageAskCancel: void;
   workLinks: WorkLinks;
+  flowOutside: OutsideWorks;
   shelfFile: ShelfFileDetails;
   shelfResolve: ShelfFileDetails;
   shelfReveal: void;

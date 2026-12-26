@@ -1018,6 +1018,11 @@ export class Service {
         this.db.project(p.projectId);
         return this.links.load(p);
       }
+      case "flowOutside": {
+        const p = schemas.flowOutside.parse(args);
+        this.db.project(p.projectId);
+        return this.links.outside(p.projectId, p.ids);
+      }
       case "shelfFile":
         return this.shelf.fileDetails(schemas.shelfFile.parse(args).fileId);
       case "shelfResolve": {
