@@ -119,7 +119,7 @@ async function freeName(dir: string, name: string) {
 export class Shelf {
   readonly vectors: VectorIndex;
   readonly ollama: OllamaLocal;
-  private resolver: ShelfResolver;
+  readonly resolver: ShelfResolver;
   private control: AbortController | null = null;
   private running: Promise<void> | null = null;
   private timer?: ReturnType<typeof setInterval>;
@@ -972,9 +972,10 @@ export class Shelf {
    * index extracts it without another bibliographic lookup. The app only adds
    * files to the root; moving them into folders stays with the shelf's intake tool.
    * Copies of the same bytes in the app's own folder become links and are removed.
+   * `folder` stores it there instead: a published version goes beside the preprint it replaces.
    */
-  async deposit(source: string, workId: string, options: { hash?: string; signal?: AbortSignal; method?: "app" | "hash"; fields?: Partial<Attachment> } = {}): Promise<Attachment> {
-    const { signal } = options;
+  async deposit(source: string, workId: string, options: { hash?: string; signal?: AbortSignal; method?: "app" | "hash"; folder?: string; fields?: Partial<Attachment> } = {}): Promise<Attachment> {
+    const { signal, folder = "" } = options;
     const root = await this.writableRoot();
     const hash = options.hash || (await hashFile(source, signal));
     const work = this.db.get(workId);
@@ -989,7 +990,8 @@ export class Shelf {
         await copyFile(source, temp);
         if ((await hashFile(temp, signal)) !== hash) throw new AppError("COPY_HASH", "서고에 복사한 PDF의 내용이 원본과 다릅니다.");
         signal?.throwIfAborted();
-        name = await freeName(root.path, formatShelfFilename(work));
+        name = await freeName(join(root.path, folder), formatShelfFilename(work));
+        if (folder) name = `${folder}/${name}`;
         await rename(temp, join(root.path, name));
       } finally {
         await rm(temp, { force: true });
@@ -997,11 +999,11 @@ export class Shelf {
       const info = await stat(join(root.path, name));
       const id = randomUUID();
       this.db.transaction(() => {
-        this.db.db.prepare("INSERT INTO shelf_folders VALUES(?,?,'',NULL,?,1) ON CONFLICT(root_id,rel_path) DO UPDATE SET present=1").run(folderId(root.id, ""), root.id, root.name);
+        this.ensureFolder(root, folder);
         this.clearMissingAt(root.id, name);
-        const fileInfo: ShelfFileInfo = { parsed: parseShelfFilename(name), resolution: { method: options.method || "app", at: now() } };
+        const fileInfo: ShelfFileInfo = { parsed: parseShelfFilename(basename(name)), resolution: { method: options.method || "app", at: now() } };
         this.db.db.prepare("INSERT INTO shelf_files VALUES(?,?,?,?,?,?,?,?,?,?,NULL,'hashed','ok',?,?,NULL)")
-          .run(id, root.id, folderId(root.id, ""), name, info.size, Math.trunc(info.mtimeMs), hash, info.size, Math.trunc(info.mtimeMs), workId, JSON.stringify(fileInfo), now());
+          .run(id, root.id, folderId(root.id, folder), name, info.size, Math.trunc(info.mtimeMs), hash, info.size, Math.trunc(info.mtimeMs), workId, JSON.stringify(fileInfo), now());
         // The work's earlier copy of these bytes keeps its id (and download details) as the shelf file's attachment.
         const own = this.db.attachments(workId).find((a) => a.hash === hash && !a.shelfFileId);
         if (own) this.db.db.prepare("UPDATE shelf_files SET attachment_id=? WHERE id=?").run(own.id, id);
@@ -1351,6 +1353,25 @@ export class Shelf {
       void this.scan("moved");
     }
   }
+  /** A folder's rows, and those of the folders above it. */
+  private ensureFolder(root: RootRow, folder: string) {
+    for (let rel: string | null = folder; rel !== null; rel = parentRel(rel))
+      this.db.db.prepare("INSERT INTO shelf_folders VALUES(?,?,?,?,?,1) ON CONFLICT(root_id,rel_path) DO UPDATE SET present=1")
+        .run(folderId(root.id, rel), root.id, rel, parentRel(rel) === null ? null : folderId(root.id, parentRel(rel)!), rel ? basename(rel) : root.name);
+  }
+  /** A released file is back on the shelf: its row and attachments return as they were, at the path it has now. */
+  readopt(row: FileRow, attachments: Attachment[], relPath: string, mtime: number) {
+    const root = this.root();
+    if (!root) return;
+    const folder = parentRel(relPath) ?? "";
+    this.ensureFolder(root, folder);
+    this.clearMissingAt(root.id, relPath, row.id);
+    const next: FileRow = { ...row, root_id: root.id, rel_path: relPath, folder_id: folderId(root.id, folder), mtime,
+      hashed_mtime: row.hashed_mtime !== null && row.hashed_mtime === row.mtime ? mtime : row.hashed_mtime, seen_at: now(), missing_since: null };
+    this.db.db.prepare(`INSERT OR REPLACE INTO shelf_files(${Object.keys(next).join(",")}) VALUES(${Object.keys(next).map(() => "?").join(",")})`).run(...Object.values(next) as (string | number | null)[]);
+    for (const a of attachments) this.db.saveAttachment({ ...a, path: join(root.path, relPath), name: basename(relPath), exists: true, shelfFileId: row.id });
+    this.revision++;
+  }
   /** Record a move made by the app: the row keeps its work, embedding and attachments at the new path. */
   relocate(id: string, relPath: string, mtime: number) {
     const root = this.root();
@@ -1358,9 +1379,7 @@ export class Shelf {
     if (!root || !row) return;
     const folder = parentRel(relPath) ?? "";
     this.db.transaction(() => {
-      for (let rel: string | null = folder; rel !== null; rel = parentRel(rel))
-        this.db.db.prepare("INSERT INTO shelf_folders VALUES(?,?,?,?,?,1) ON CONFLICT(root_id,rel_path) DO UPDATE SET present=1")
-          .run(folderId(root.id, rel), root.id, rel, parentRel(rel) === null ? null : folderId(root.id, parentRel(rel)!), rel ? basename(rel) : root.name);
+      this.ensureFolder(root, folder);
       this.clearMissingAt(root.id, relPath, id);
       // A rename keeps the bytes: carry the hash stamp over so the next scan does not hash and extract again.
       const hashedMtime = row.hashed_mtime !== null && row.hashed_mtime === row.mtime ? mtime : row.hashed_mtime;

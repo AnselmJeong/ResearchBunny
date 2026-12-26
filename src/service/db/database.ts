@@ -33,6 +33,7 @@ import {
   relatedness,
 } from "../../shared/domain";
 import type { ShelfSearchResult } from "../../shared/shelf";
+import { isPreprintRecord, preprintOrigin } from "../../shared/published";
 import { citationWarnings, couplingLinks, graphNodeIds, semanticLinks } from "../../shared/graph";
 import { fromBlob } from "../shelf/vectors";
 import { ScreeningStore } from "../screening/store";
@@ -140,6 +141,8 @@ export class Library {
       CREATE TABLE IF NOT EXISTS research_state(research_id TEXT NOT NULL REFERENCES researches(id) ON DELETE CASCADE,key TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(research_id,key));
       -- A project's ScholarPen folder, by its name under the shared root; one project per folder.
       CREATE TABLE IF NOT EXISTS project_links(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,folder TEXT NOT NULL UNIQUE);
+      -- Preprints replaced by their published version, each with what undoing it needs.
+      CREATE TABLE IF NOT EXISTS published_swaps(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,created_at TEXT NOT NULL,data TEXT NOT NULL);
       PRAGMA user_version=3;
     `);
     if (!this.projects().length) this.createProject("내 연구", "");
@@ -324,6 +327,12 @@ export class Library {
       if (match.conflict)
         throw new AppError("IDENTITY_CONFLICT", match.conflict);
       const old = match.id ? this.get(match.id) : null;
+      // Replaced by its published version (출판본 확인): a search that meets the preprint again must not bring it back.
+      const origin = old && preprintOrigin(old);
+      if (old && origin) {
+        if (isPreprintRecord(incoming)) return { work: old, existing: true };
+        incoming = { ...incoming, raw: { ...incoming.raw, preprint: origin } };
+      }
       let work: Work = old
         ? {
             ...old,

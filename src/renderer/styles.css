@@ -4041,6 +4041,27 @@ html[data-theme="dark"] .selection-bar .primary {
 .shelf-tree > .shelf-new-folder:hover { background: var(--accent-soft); }
 .shelf-tree > .shelf-new-folder .topic-name { overflow-wrap: anywhere; line-height: 1.5; }
 
+/* 출판본 확인 */
+.published-notice { display: grid; grid-template-columns: 15px minmax(0, 1fr); align-items: center; gap: 8px; width: 100%; padding: 6px 10px 6px 30px; border: 0; background: transparent; color: var(--accent); font-size: 12px; text-align: left; }
+.published-notice:hover { background: var(--accent-soft); }
+.published-notice .topic-name { overflow-wrap: anywhere; line-height: 1.5; }
+.published .shelf-sort-status .subtle { margin-left: 6px; }
+.published > progress { width: 100%; margin: -4px 0 12px; }
+.published .shelf-sort-result p { margin: 0 0 4px; }
+.published .shelf-sort-items li { grid-template-columns: auto minmax(0, 1fr) auto; }
+.published .shelf-sort-items li > .shelf-sort-paper:first-child { grid-column: 1 / 3; }
+.published .shelf-sort-items li.published-empty { display: block; padding: 18px 6px; }
+.published-change { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; }
+.published-help { margin: 0 0 8px; }
+.published-tools, .published-actions { display: flex; align-items: center; gap: 12px; }
+.published-actions { flex-direction: column; align-items: flex-end; gap: 6px; }
+.published-footer .check { font-size: 12px; }
+.published-footer > button:first-of-type { margin-left: auto; }
+@media (max-width: 700px) {
+  .published .shelf-sort-items li { grid-template-columns: auto minmax(0, 1fr); }
+  .published-actions { grid-column: 2; flex-direction: row; }
+}
+
 /* What the search box searches: OpenAlex in 문헌 탐색, the shelf or a folder, or the list on screen. */
 .search-scope {
   display: inline-flex;

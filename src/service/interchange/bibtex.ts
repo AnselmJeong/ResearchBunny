@@ -185,7 +185,8 @@ export function exportBib(
         .map((a) => (a.includes(",") ? escapeBib(a) : `{${escapeBib(a)}}`))
         .join(" and ");
     set("year", w.year, "year");
-    set("journal", w.venue, "venue");
+    // BibTeX prints the proceedings of a conference paper from `booktitle`; `journal` would be ignored.
+    set(!w.bibType && ["conference-paper", "proceedings-article"].includes(w.type) ? "booktitle" : "journal", w.venue, "venue");
     set("doi", w.doi, "doi");
     set("url", w.url, "url");
     set("volume", w.volume, "volume");
@@ -223,6 +224,7 @@ export function exportBib(
           preprint: "unpublished",
           "book-chapter": "incollection",
           "proceedings-article": "inproceedings",
+          "conference-paper": "inproceedings",
         }[w.type] ||
         w.type
       ).replace(/[^a-z]/gi, "") || "misc";

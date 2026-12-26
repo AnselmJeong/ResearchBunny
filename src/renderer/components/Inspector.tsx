@@ -1,4 +1,5 @@
 import { isDoiLink, pmidOf } from "../../shared/domain";
+import { isPreprintRecord, preprintOrigin } from "../../shared/published";
 import { useEffect, useRef, useState } from "react";
 import { LinkPanel, LINK_LABELS, type LinkStash } from "./LinkPanel";
 import { ScreeningInspector } from "./ScreeningInspector";
@@ -79,6 +80,8 @@ export function Inspector({
   const [tab, setTab] = useState<"abstract" | "evidence" | "notes">("abstract");
   // The footer's lists replace the details; papers opened from a list leave a trail back to it.
   const [links, setLinks] = useState<LinkMode | null>(null);
+  /** The preprint this record was before 출판본 확인 replaced it. */
+  const preprint = work && preprintOrigin(work);
   const [trail, setTrail] = useState<TrailStep[]>([]);
   const [restoring, setRestoring] = useState<{ stash: LinkStash; visited: string } | null>(null);
   const expected = useRef<string | null>(null);
@@ -658,6 +661,7 @@ export function Inspector({
                         ? `${(a.size / 1024 / 1024).toFixed(1)} MB · ${a.mode === "managed" ? "관리 복사" : a.shelfFileId ? "서고" : "외부 연결"}`
                         : "파일 연결 끊김"}{" "}
                       · {a.status}
+                      {a.version === "submittedVersion" && !isPreprintRecord(work) && " · PDF는 프리프린트"}
                     </small>
                     <div className="inline-actions">
                       <button
@@ -712,6 +716,9 @@ export function Inspector({
               <br />
               Citekey: {work.citekey}
             </p>
+            {preprint && <p className="subtle">
+              프리프린트에서 바꿈: {[preprint.venue, preprint.year].filter(Boolean).join(", ")}{preprint.doi ? ` · ${preprint.doi}` : ""} · {new Date(preprint.at).toLocaleDateString()}
+            </p>}
             {Object.keys(work.edits).length > 0 && (
               <details>
                 <summary>
@@ -767,8 +774,9 @@ export function Inspector({
                   직전 병합 되돌리기
                 </button>
                 <p className="subtle">
-                  preprint·출판본이 다르면 병합하지 마세요. 병합 직후 다른 편집
-                  전까지 되돌릴 수 있습니다.
+                  프리프린트와 출판본은 여기서 병합하지 말고 서고나 아카이브의
+                  ‘출판본 확인’에서 바꾸세요. 병합은 직후 다른 편집 전까지
+                  되돌릴 수 있습니다.
                 </p>
               </div>
             )}

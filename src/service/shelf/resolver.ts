@@ -94,6 +94,19 @@ export class ShelfResolver {
     return found;
   }
 
+  /** The current records of known OpenAlex works, 50 per call. */
+  async byId(ids: string[], signal: AbortSignal, onCall: () => void): Promise<Map<string, Work>> {
+    const found = new Map<string, Work>();
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 50) {
+      signal.throwIfAborted();
+      this.reserve(1);
+      const page = await this.oa.page({ filter: `openalex:${unique.slice(i, i + 50).join("|")}`, per_page: "50" }, signal, onCall);
+      for (const work of page.works) if (work.openalex) found.set(work.openalex, work);
+    }
+    return found;
+  }
+
   async byTitle(input: ResolveInput, signal: AbortSignal, onCall: () => void): Promise<Resolution> {
     const query = searchText(input.title);
     if (query.length < 12) return { kind: "none", candidates: [], note: "제목이 짧아 검색하지 않음" };

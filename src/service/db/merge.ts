@@ -30,7 +30,7 @@ const OWNED: [table: string, column: string][] = [
  * the value before and after. Undo puts back only these, so work done since on
  * other papers, reports and runs is left alone.
  */
-interface MergeRecord {
+export interface MergeRecord {
   v: 2;
   keepId: string;
   removeId: string;
@@ -76,13 +76,13 @@ function mergedWork(keep: Work, remove: Work): Work {
   };
 }
 
-export function mergeWorks(db: Library, keepId: string, removeId: string) {
+export function mergeWorks(db: Library, keepId: string, removeId: string): MergeRecord {
   if (keepId === removeId)
     throw new AppError("INVALID", "서로 다른 문헌을 선택하세요.");
   const keep = db.get(keepId),
     remove = db.get(removeId);
   const sql = db.db;
-  db.transaction(() => {
+  return db.transaction(() => {
     const record: MergeRecord = {
       v: 2,
       keepId,
@@ -225,6 +225,7 @@ export function mergeWorks(db: Library, keepId: string, removeId: string) {
     sql
       .prepare("INSERT OR REPLACE INTO merge_history VALUES(1,?,?)")
       .run(JSON.stringify(record), db.pref<number>("revision") ?? 0);
+    return record;
   });
 }
 
@@ -243,6 +244,30 @@ function restoreShelf(db: Library, ids: string[], shelf: MergeRecord["shelf"]) {
       .run(e.work_id, e.model, e.prompt, e.basis, e.text_hash, e.dim, Buffer.from(String(e.vector), "base64"), e.created_at);
 }
 
+/** Put back what one merge changed. The caller holds the transaction, with foreign keys off. */
+export function restoreMerge(db: Library, saved: MergeRecord) {
+  const sql = db.db;
+  const { keepId, removeId } = saved;
+  for (const [table, column] of OWNED) {
+    sql.prepare(`DELETE FROM ${table} WHERE ${column} IN (?,?)`).run(keepId, removeId);
+    for (const r of saved.owned[table] || []) insert(db, table, r);
+  }
+  // With its rowid, so the search index rows of other works still point at them.
+  for (const work of saved.works) insert(db, "works", work);
+  // A run or seed profile that moved on since keeps its newer state.
+  for (const run of saved.runs)
+    sql.prepare("UPDATE runs SET data=? WHERE id=? AND data=?").run(run.before, run.id, run.after);
+  for (const seed of saved.seeds)
+    sql.prepare("UPDATE seed_profiles SET data=? WHERE id=? AND data=?").run(seed.before, seed.id, seed.after);
+  sql.prepare("UPDATE import_items SET work_id=? WHERE id IN (SELECT value FROM json_each(?))").run(removeId, JSON.stringify(saved.importItems));
+  sql.prepare("UPDATE chat_threads SET work_id=?,data=json_set(data,'$.workId',?) WHERE id IN (SELECT value FROM json_each(?))").run(removeId, removeId, JSON.stringify(saved.chats.threads));
+  for (const scope of saved.chats.movedHeads) sql.prepare("DELETE FROM chat_heads WHERE scope=?").run(scope);
+  for (const head of saved.chats.heads) sql.prepare("INSERT OR REPLACE INTO chat_heads VALUES(?,?)").run(head.scope, head.thread_id);
+  for (const pref of saved.chats.legacy) sql.prepare("UPDATE OR IGNORE preferences SET key=? WHERE key=?").run(pref.from, pref.to);
+  restoreShelf(db, [keepId, removeId], saved.shelf);
+  for (const paper of saved.research ?? []) sql.prepare("UPDATE research_papers SET work_id=? WHERE research_id=? AND key=?").run(removeId, paper.research_id, paper.key);
+}
+
 export function undoMerge(db: Library): boolean {
   const row = db.db
     .prepare("SELECT data,revision FROM merge_history WHERE id=1")
@@ -259,25 +284,7 @@ export function undoMerge(db: Library): boolean {
   try {
     db.transaction(() => {
       if (saved.v === 2) {
-        const { keepId, removeId } = saved;
-        for (const [table, column] of OWNED) {
-          sql.prepare(`DELETE FROM ${table} WHERE ${column} IN (?,?)`).run(keepId, removeId);
-          for (const r of saved.owned[table] || []) insert(db, table, r);
-        }
-        // With its rowid, so the search index rows of other works still point at them.
-        for (const work of saved.works) insert(db, "works", work);
-        // A run or seed profile that moved on since keeps its newer state.
-        for (const run of saved.runs)
-          sql.prepare("UPDATE runs SET data=? WHERE id=? AND data=?").run(run.before, run.id, run.after);
-        for (const seed of saved.seeds)
-          sql.prepare("UPDATE seed_profiles SET data=? WHERE id=? AND data=?").run(seed.before, seed.id, seed.after);
-        sql.prepare("UPDATE import_items SET work_id=? WHERE id IN (SELECT value FROM json_each(?))").run(removeId, JSON.stringify(saved.importItems));
-        sql.prepare("UPDATE chat_threads SET work_id=?,data=json_set(data,'$.workId',?) WHERE id IN (SELECT value FROM json_each(?))").run(removeId, removeId, JSON.stringify(saved.chats.threads));
-        for (const scope of saved.chats.movedHeads) sql.prepare("DELETE FROM chat_heads WHERE scope=?").run(scope);
-        for (const head of saved.chats.heads) sql.prepare("INSERT OR REPLACE INTO chat_heads VALUES(?,?)").run(head.scope, head.thread_id);
-        for (const pref of saved.chats.legacy) sql.prepare("UPDATE OR IGNORE preferences SET key=? WHERE key=?").run(pref.from, pref.to);
-        restoreShelf(db, [keepId, removeId], saved.shelf);
-        for (const paper of saved.research ?? []) sql.prepare("UPDATE research_papers SET work_id=? WHERE research_id=? AND key=?").run(removeId, paper.research_id, paper.key);
+        restoreMerge(db, saved);
       } else if (Array.isArray(saved.works)) {
         for (const t of [...LEGACY_TABLES].reverse())
           sql.prepare(`DELETE FROM ${t}`).run();
