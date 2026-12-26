@@ -9,6 +9,7 @@ import type { ScreeningJob, ScreeningSnapshot } from "./screening";
 import type { EvidenceJob, EvidenceTableConfig, EvidenceTableView } from "./evidence";
 import type { ScholarPenState } from "./scholarpen";
 import type { ShelfAdoptResult, ShelfMovePreview, ShelfStatusResult, ShelfRelated, ShelfSearchResult, ShelfCandidate, ParsedFilename, ShelfFileInfo, ShelfSortResult, ShelfSortView, ShelfLeafList, ShelfReclassDraft, ShelfReclassResult, ShelfReclassView } from "./shelf";
+import type { PublishedUndoResult, PublishedView } from "./published";
 import type {
   Snapshot,
   ListResult,
@@ -545,6 +546,16 @@ export const schemas = {
   shelfReclassApply: z.object({ ...reclassTarget, fileIds: z.array(id).max(10000) }),
   shelfReclassUndo: z.object({}),
   shelfReclassIgnore: z.object({ path: z.string().min(1).max(1000), ignored: z.boolean() }),
+  /** 출판본 확인: preprints that have been published, and the replacements that can be undone. */
+  publishedState: z.object({}),
+  publishedCheck: z.object({}),
+  publishedCancel: z.object({}),
+  publishedApply: z.object({ workIds: z.array(id).min(1).max(5000), useBrowser: z.boolean().default(false) }),
+  publishedUndo: z.object({ id }),
+  /** Without a paper, `ignored: false` shows every hidden one again. */
+  publishedIgnore: z.object({ workId: id.optional(), ignored: z.boolean() }),
+  /** The published version's page, in the person's browser. */
+  publishedOpen: z.object({ workId: id }),
   duplicates: z.object({ workId: id }),
   merge: z.object({ keepId: id, removeId: id }),
   undoMerge: z.object({}),
@@ -563,6 +574,7 @@ const READ_ONLY = new Set<Command>([
   "snapshot", "projectStats", "list", "inspect", "attachments", "saveUi", "duplicates", "exportPreview", "pdfExportPreview", "pdfDownloadPreview",
   "missingPdfs", "openChromeLogin", "shelfStatus", "shelfMovePreview", "shelfRelated", "shelfSearch", "workLinks", "flowOutside", "shelfFile", "shelfReveal",
   "chooseShelfRoot", "shelfSortState", "shelfLeaves", "shelfLeafDraft", "shelfReclassState", "shelfReclassDraft",
+  "publishedState", "publishedCheck", "publishedCancel", "publishedOpen",
   "passageSearch", "passageAsk", "passageAskCancel", "passageStatus", "importItems", "previewTrashDeletion", "previewBib", "seedQueries",
   "testConnection", "openExternal",
 ]);
@@ -746,6 +758,13 @@ export interface Outputs {
   shelfReclassApply: ShelfReclassResult;
   shelfReclassUndo: ShelfReclassResult;
   shelfReclassIgnore: void;
+  publishedState: PublishedView;
+  publishedCheck: PublishedView;
+  publishedCancel: void;
+  publishedApply: PublishedView;
+  publishedUndo: PublishedUndoResult;
+  publishedIgnore: void;
+  publishedOpen: void;
   duplicates: WorkView[];
   merge: void;
   undoMerge: boolean;

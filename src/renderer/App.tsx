@@ -14,6 +14,7 @@ import {
   ArrowDown,
   Bookmark,
   BookmarkMinus,
+  BookCheck,
   BookOpen,
   Check,
   ChevronDown,
@@ -106,6 +107,7 @@ import { DownloadDialog } from "./components/DownloadDialog";
 import { ShelfSortDialog } from "./components/ShelfSortDialog";
 import { ShelfFileDialog } from "./components/ShelfFileDialog";
 import { ShelfReclassDialog } from "./components/ShelfReclassDialog";
+import { PublishedDialog } from "./components/PublishedDialog";
 import { Settings } from "./components/Settings";
 import { GenealogyWorkspace } from "./components/GenealogyWorkspace";
 import { ResearchHome, type ResearchPage } from "./components/ResearchPanel";
@@ -171,6 +173,7 @@ type Dialog =
   | "shelfSort"
   | "shelfFile"
   | "shelfReclass"
+  | "published"
   | "screening"
   | null;
 function Bunny({ size = 27 }: { size?: number }) {
@@ -1159,6 +1162,13 @@ export function App() {
               requestAnimationFrame(() => document.getElementById("settings-shelf")?.scrollIntoView());
             }}
           />
+          {/* Preprints of the shelf and of every project: a question, not a place to browse. */}
+          {(snapshot.published.count > 0 || snapshot.published.replacing) && <button className="published-notice"
+            data-help="프리프린트로 보관한 논문 가운데 학술지나 학회에 정식으로 나온 것입니다. 확인하고 고른 논문만 출판본으로 바꿉니다."
+            onClick={() => setDialog("published")}>
+            {snapshot.published.replacing ? <LoaderCircle size={15} className="spin" /> : <BookCheck size={15} />}
+            <span className="topic-name">{snapshot.published.replacing ? "출판본으로 바꾸는 중" : `출판된 프리프린트 ${snapshot.published.count.toLocaleString()}편`}</span>
+          </button>}
           <div className="nav-label">라이브러리</div>
           <ArchiveTree
             key={projectId}
@@ -1508,6 +1518,11 @@ export function App() {
                     data-help="폴더의 분류 규칙을 정하고, 다른 폴더에 있는 논문 가운데 그 규칙에 맞는 것을 찾아 옮깁니다. 규칙과 파일은 승인한 뒤에만 바뀌고 한 번에 되돌릴 수 있습니다."
                     onClick={() => openReclass(newLeaf?.path ?? shelfLeaf?.relPath.normalize("NFC") ?? null)}>
                     <FolderSync size={15} /> {newLeaf ? "새 분류로 등록" : "재분류"}
+                  </button>}
+                  {(scope === "archive" || (scope === "shelf" && shelfScopeAll)) && <button className="secondary"
+                    data-help="arXiv·bioRxiv 같은 프리프린트로 보관한 논문이 정식으로 출판되었는지 확인하고, 고른 논문을 출판본으로 바꿉니다. 서고와 모든 프로젝트의 아카이브를 함께 봅니다."
+                    onClick={() => setDialog("published")}>
+                    <BookCheck size={15} /> 출판본 확인
                   </button>}
                   {scope === "shelf" && <button className="secondary" disabled={!snapshot.shelf.online || ["paused", "scanning"].includes(snapshot.shelf.job.state)}
                     data-help="서고 폴더를 지금 다시 읽어, Finder에서 지우거나 옮긴 PDF를 바로 반영합니다. 지운 PDF는 서지·임베딩 기록과 함께 색인에서 빼고, 프로젝트 논문의 PDF 연결은 같은 논문의 다른 서고 PDF로 옮깁니다. 서고 파일은 건드리지 않습니다."
@@ -2784,6 +2799,7 @@ export function App() {
         onClose={() => setDialog(null)} onError={onError} onSettings={() => setDialog("settings")} />}
       {dialog === "shelfReclass" && <ShelfReclassDialog aiEnabled={snapshot.settings.aiEnabled} folder={reclassing}
         onClose={() => setDialog(null)} onError={onError} onSettings={() => setDialog("settings")} />}
+      {dialog === "published" && <PublishedDialog onClose={() => setDialog(null)} onError={onError} />}
       {dialog === "shelfFile" && <ShelfFileDialog aiEnabled={snapshot.settings.aiEnabled}
         papers={filing.map((id) => ({ id, title: list.works.find((w) => w.id === id)?.title }))}
         onClose={() => setDialog(null)} onError={onError}

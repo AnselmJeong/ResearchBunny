@@ -58,6 +58,7 @@ import { PassageAnswerer } from "./passages/answer";
 import { SHELF_ALL } from "../shared/shelf";
 import { ShelfSorter } from "./shelf/sorter";
 import { ShelfReclassifier } from "./shelf/reclassifier";
+import { PublishedVersions } from "./published";
 import { searchEvidence, type SearchKeys } from "./chat/search";
 import type { ChatSource } from "../shared/chat";
 export class Service {
@@ -84,6 +85,7 @@ export class Service {
   answers: PassageAnswerer;
   sorter: ShelfSorter;
   reclassifier: ShelfReclassifier;
+  published: PublishedVersions;
   genealogy: GenealogyEngine;
   research: ResearchEngine;
   /** The Ollama Cloud decision model, for screening. */
@@ -201,6 +203,11 @@ export class Service {
     });
     this.sorter = new ShelfSorter(this.db, this.shelf, this.shelfQueries, this.ai, emit);
     this.reclassifier = new ShelfReclassifier(this.db, this.shelf, this.sorter, this.ai, emit);
+    this.published = new PublishedVersions({
+      db: this.db, shelf: this.shelf, sorter: this.sorter, downloads: this.downloads, emit,
+      busy: () => this.busy(),
+      chromeReady: () => this.chrome.ready(),
+    });
     this.evidenceTables = new EvidenceTables({
       db: this.db,
       ai: new GenealogyAI(this.db, { codex: this.codex, claude: this.claude, ollama: this.ollama }, models),
@@ -240,7 +247,7 @@ export class Service {
       emit,
       pubmedKey: () => this.secrets.pubmed,
       shelfWritable: () => this.shelfWritable().then(() => true, () => false),
-      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.sorting(),
+      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.sorting() || this.published.busy(),
       tools: genealogyTools,
     });
     this.research = new ResearchEngine({
@@ -256,7 +263,7 @@ export class Service {
       folderWorks: (folderId) => this.db.shelfScope(folderId),
       indexed: (ids) => this.indexedWorks(ids),
       shelfWritable: () => this.shelfWritable().then(() => true, () => false),
-      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.sorting(),
+      busy: () => this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.sorting() || this.published.busy(),
       tools: genealogyTools,
     });
   }
@@ -351,7 +358,7 @@ export class Service {
     this.downloadsSyncing.unref?.();
   }
   busy() {
-    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || this.sorting() || this.genealogy.active.size > 0 || this.research.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0;
+    return this.chat.active.size > 0 || this.answers.active.size > 0 || this.discovery.active.size > 0 || this.pdf.active.size > 0 || this.downloads.active.size > 0 || this.classifier.active.size > 0 || this.sorting() || this.genealogy.active.size > 0 || this.research.active.size > 0 || this.screener.active.size > 0 || this.evidenceTables.active.size > 0 || this.published.busy();
   }
   settings(): Settings {
     const saved = this.db.pref<Partial<AIConfig>>("ai");
@@ -380,6 +387,7 @@ export class Service {
         this.downloads.startRecoveryMonitor(() => this.busy());
         this.shelf.start();
         this.scholarpen.start();
+        this.published.start();
         return true;
       case "rememberDownloadDirectory":
         return this.downloads.rememberDirectory(args.directory);
@@ -400,6 +408,7 @@ export class Service {
           counts: this.db.counts(projectId),
           settings: this.settings(),
           shelf: { ...this.shelf.summary(projectId), newFolders: this.reclassifier.folders() },
+          published: this.published.summary(),
           genealogies: this.genealogy.store.list(projectId),
           researches: this.research.store.list(projectId),
           screening: this.screener.snapshot(projectId),
@@ -1078,6 +1087,24 @@ export class Service {
         this.reclassifier.ignore(p.path, p.ignored);
         return;
       }
+      case "publishedState":
+        return this.published.view();
+      case "publishedCheck":
+        return this.published.check();
+      case "publishedCancel":
+        this.published.cancel();
+        return;
+      case "publishedApply":
+        return this.published.apply(schemas.publishedApply.parse(args));
+      case "publishedUndo":
+        return this.published.undo(schemas.publishedUndo.parse(args).id);
+      case "publishedIgnore": {
+        const p = schemas.publishedIgnore.parse(args);
+        this.published.ignore(p.workId, p.ignored);
+        return;
+      }
+      case "publishedUrl":
+        return this.published.url(schemas.publishedOpen.parse(args).workId);
       case "shutdown":
         clearTimeout(this.downloadsSyncing);
         this.downloads.stopRecoveryMonitor();
@@ -1087,6 +1114,7 @@ export class Service {
         this.answers.stop();
         this.sorter.cancel();
         this.reclassifier.cancel();
+        this.published.stop();
         this.chat.close();
         this.codex.close();
         this.claude.close();

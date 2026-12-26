@@ -89,7 +89,7 @@ const extractedSchema = z.object({
   title: z.string(), authors: z.string(), dois: z.array(z.string()),
   pages: z.number().nullable(), text: z.string(), status: z.string(), emptyPages: z.number().optional(),
 });
-type Extracted = z.infer<typeof extractedSchema> & { /** The reader ran out of time; the PDF itself may be fine. */ timedOut?: boolean };
+export type Extracted = z.infer<typeof extractedSchema> & { /** The reader ran out of time; the PDF itself may be fine. */ timedOut?: boolean };
 export function extractPdf(
   path: string,
   workerPath: string,

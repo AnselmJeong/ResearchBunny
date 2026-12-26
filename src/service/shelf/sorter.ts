@@ -976,4 +976,46 @@ export class ShelfSorter {
       this.applying = false;
     }
   }
+
+  /**
+   * Put back files an earlier move took out of the index, such as a preprint PDF in
+   * `_duplicated`. `commit` records them with indexing still stopped, so a walk never
+   * meets a file the library does not know yet. Files no longer there are left out.
+   */
+  async restore(files: { path: string; folder: string }[], heading: string, commit: (placed: Map<string, { relPath: string; mtime: number }>) => void) {
+    if (this.busy() || this.reclassifying()) throw new AppError("BUSY", "서고 파일을 옮기거나 제안을 만드는 중입니다. 끝난 뒤 다시 시도하세요.");
+    this.applying = true;
+    try {
+      const root = await this.shelf.writableRoot();
+      const ledger = await isDir(join(root.path, "_system"));
+      const moveLog = join(root.path, "_system", "move_log.jsonl");
+      await this.shelf.hold(async () => {
+        const placed = new Map<string, { relPath: string; mtime: number }>();
+        for (const { path, folder } of files) {
+          const dir = folder ? await findDir(root.path, folder) : "";
+          if (dir === null || !(await exists(join(root.path, path)))) continue;
+          const name = await freeName(join(root.path, dir), basename(path));
+          const rel = dir ? `${dir}/${name}` : name;
+          const entry = { id: -100, src: path, dst: rel, st: "moving", ts: localStamp(), by: "ResearchBunny" };
+          if (ledger) await appendFile(moveLog, pyJson(entry) + "\n");
+          try {
+            await rename(join(root.path, path), join(root.path, rel));
+          } catch {
+            if (ledger) await appendFile(moveLog, pyJson({ ...entry, st: "failed", ts: localStamp() }) + "\n").catch(() => {});
+            continue;
+          }
+          placed.set(path, { relPath: rel, mtime: Math.trunc((await stat(join(root.path, rel))).mtimeMs) });
+        }
+        commit(placed);
+        if (ledger && placed.size) {
+          await mkdir(join(root.path, "_system", "logs"), { recursive: true });
+          await appendFile(join(root.path, "_system", "logs", `intake-${localStamp().slice(0, 10)}.md`),
+            `\n## ${heading} ${localStamp(new Date(), true)} · ResearchBunny\n${[...placed.values()].map((p) => `- ${p.relPath}\n`).join("")}`);
+          await writeIndex(root.path);
+        }
+      });
+    } finally {
+      this.applying = false;
+    }
+  }
 }

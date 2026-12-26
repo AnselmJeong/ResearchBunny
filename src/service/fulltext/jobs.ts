@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { Library } from "../db/database";
-import { extractPdf, hashFile, verifyPdf, hasValidPdf } from "../interchange/pdf";
+import { extractPdf, hashFile, verifyPdf, hasValidPdf, type Extracted } from "../interchange/pdf";
 import { cleanDoi, DEFAULT_SCIHUB_MIRRORS, FulltextEngine, isBook, SciHubError, sciHubMirrors } from "./engine";
 import type { BrowserRetrieval, RetrievalOptions } from "./chrome";
 import { LocalDownloads, downloadDirectories, isAuxiliaryPdf } from "./local-downloads";
@@ -104,6 +104,7 @@ export class PdfDownloads {
       throw new AppError('WRONG_PDF', '새 다운로드의 DOI·제목이 대상 문헌과 일치하지 않아 첨부하지 않았습니다.');
     if (expectedDoi && detected.length === 1 && detected[0] !== expectedDoi && titleSimilarity(work.title, inspected.title) < 0.5)
       throw new AppError('WRONG_PDF', 'PDF의 DOI·제목이 대상 논문과 다릅니다. 직접 확인 후 연결하세요.');
+    return inspected;
   }
   private async attach(run: Run, item: PdfDownloadItem, work: Work, path: string, signal: AbortSignal, retrieved: RetrievedPdf, downloadedPath?: string) {
     const hash = await hashFile(path, signal);
@@ -412,6 +413,63 @@ export class PdfDownloads {
       }
     }
   }
+  /** One paper's PDF by every route allowed: public copies and publisher pages, the app's Chrome, then Sci-Hub mirrors. */
+  private async obtain(work: Work, path: string, staging: string, signal: AbortSignal, progress: (message: string) => void, validate: (candidate: RetrievedPdf) => Promise<void>,
+    options: { browser: boolean; interactive: boolean; mirrors: string[] }, chrome: { error?: AppError }): Promise<RetrievedPdf> {
+    let failure: unknown;
+    // Public copies need no browser; Chrome opens only the papers they leave.
+    try { return await this.engine.retrieve(work, path, signal, progress, validate); }
+    catch (error) { signal.throwIfAborted(); failure = error; }
+    // Each browser attempt saves into a folder of its own inside the run's staging.
+    const browse = (start?: string): RetrievalOptions => ({ downloads: join(staging, "chrome", randomUUID()), rejected: join(staging, "chrome-rejected"),
+      interactive: options.interactive, ...(start ? { start } : {}) });
+    const browser = options.browser ? this.browser : undefined;
+    if (browser) {
+      if (chrome.error) failure = chrome.error;
+      else try { return await browser.retrieve(work, path, signal, progress, validate, browse()); }
+      catch (error) {
+        signal.throwIfAborted();
+        const chromeFailure = error instanceof AppError ? error : new AppError("CHROME_TIMEOUT", "Chrome 원문 확보 시간이 초과되었습니다.");
+        failure = chromeFailure;
+        // Only a Chrome that cannot run at all disables it for the run.
+        // A closed window, slow page or failed command must not poison later items.
+        if (["CHROME_MISSING", "CHROME_LAUNCH"].includes(chromeFailure.code)) {
+          chrome.error = chromeFailure;
+          this.emit({type:"service-error", message:chromeFailure.message});
+        }
+      }
+    }
+    if (options.mirrors.length) {
+      try { return await this.retrieveSciHub(work, options.mirrors, path, signal, progress, validate, browser && !chrome.error ? browse : null); }
+      catch (error) {
+        signal.throwIfAborted();
+        const earlier = failure instanceof AppError ? failure.message : '공개 원문·출판사 경로에서 PDF를 확보하지 못했습니다.';
+        failure = new AppError(error instanceof AppError ? error.code : 'SCIHUB_UNAVAILABLE', `${earlier} · ${error instanceof AppError ? error.message : 'Sci-Hub 미러에서도 PDF를 받지 못했습니다.'}`);
+      }
+    }
+    throw failure;
+  }
+  /**
+   * PDFs for papers that keep one already (출판본 확인): the same routes and checks as a
+   * download run, but nothing is attached. `accept` may refuse a candidate, and the next
+   * route is tried. Chrome is let go when `fn` ends.
+   */
+  async borrow<T>(options: { useBrowser: boolean }, fn: (fetch: (work: Work, path: string, signal: AbortSignal, progress: (message: string) => void,
+    accept: (inspected: Extracted, candidate: RetrievedPdf) => Promise<void>) => Promise<RetrievedPdf>) => Promise<T>): Promise<T> {
+    const staging = join(this.db.root, "downloads", `published-${randomUUID()}`);
+    const chrome: { error?: AppError } = {};
+    const { enabled, mirrors } = this.sciHub();
+    await mkdir(staging, { recursive: true });
+    this.yieldRecovery();
+    try {
+      return await fn((work, path, signal, progress, accept) => this.obtain(work, path, staging, signal, progress,
+        async (candidate) => accept(await this.validate(work, path, signal, candidate), candidate),
+        { browser: options.useBrowser, interactive: true, mirrors: enabled ? mirrors : [] }, chrome));
+    } finally {
+      await this.browser?.release?.().catch(() => {});
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+  }
   private isArchived(projectId: string, workId: string) {
     return this.db.state(projectId, workId).screening === "included" &&
       !!this.db.db.prepare("SELECT 1 FROM project_works WHERE project_id=? AND work_id=?").get(projectId, workId);
@@ -422,7 +480,7 @@ export class PdfDownloads {
     const signal = control.signal;
     const run = this.db.run(id);
     let current: PdfDownloadItem | undefined;
-    let browserError: AppError | undefined;
+    const chrome: { error?: AppError } = {};
     run.status = "running";
     this.save(run);
     try {
@@ -462,41 +520,10 @@ export class PdfDownloads {
             run.message = `${index + 1}/${run.total} · ${message} · ${item.title}`;
             this.save(run);
           };
-          const validate = (candidate: RetrievedPdf) => this.validate(work, path, itemSignal, candidate);
-          let retrieved: RetrievedPdf | undefined;
-          let failure: unknown;
-          // Public copies need no browser; Chrome opens only the papers they leave.
-          try { retrieved = await this.engine.retrieve(work, path, itemSignal, progress, validate); }
-          catch (error) { itemSignal.throwIfAborted(); failure = error; }
-          // Each browser attempt saves into a folder of its own inside the run's staging.
-          const browse = (start?: string): RetrievalOptions => ({ downloads: join(staging, "chrome", randomUUID()), rejected: join(staging, "chrome-rejected"),
-            interactive: run.download!.interactive !== false, ...(start ? { start } : {}) });
-          const browser = run.download!.useBrowser ? this.browser : undefined;
-          if (!retrieved && browser) {
-            if (browserError) failure = browserError;
-            else try { retrieved = await browser.retrieve(work, path, itemSignal, progress, validate, browse()); }
-            catch (error) {
-              itemSignal.throwIfAborted();
-              const chromeFailure = error instanceof AppError ? error : new AppError("CHROME_TIMEOUT", "Chrome 원문 확보 시간이 초과되었습니다.");
-              failure = chromeFailure;
-              // Only a Chrome that cannot run at all disables it for the run.
-              // A closed window, slow page or failed command must not poison later items.
-              if (["CHROME_MISSING", "CHROME_LAUNCH"].includes(chromeFailure.code)) {
-                browserError = chromeFailure;
-                this.emit({type:"service-error", message:chromeFailure.message});
-              }
-            }
-          }
-          const mirrors = run.download!.useSciHub ? this.sciHub().mirrors : [];
-          if (!retrieved && mirrors.length) {
-            try { retrieved = await this.retrieveSciHub(work, mirrors, path, itemSignal, progress, validate, browser && !browserError ? browse : null); }
-            catch (error) {
-              itemSignal.throwIfAborted();
-              const earlier = failure instanceof AppError ? failure.message : '공개 원문·출판사 경로에서 PDF를 확보하지 못했습니다.';
-              failure = new AppError(error instanceof AppError ? error.code : 'SCIHUB_UNAVAILABLE', `${earlier} · ${error instanceof AppError ? error.message : 'Sci-Hub 미러에서도 PDF를 받지 못했습니다.'}`);
-            }
-          }
-          if (!retrieved) throw failure;
+          const validate = async (candidate: RetrievedPdf) => { await this.validate(work, path, itemSignal, candidate); };
+          const retrieved = await this.obtain(work, path, staging, itemSignal, progress, validate, {
+            browser: !!run.download!.useBrowser, interactive: run.download!.interactive !== false, mirrors: run.download!.useSciHub ? this.sciHub().mirrors : [],
+          }, chrome);
           await this.attach(run, item, work, path, itemSignal, retrieved);
         } catch (error) {
           signal.throwIfAborted();

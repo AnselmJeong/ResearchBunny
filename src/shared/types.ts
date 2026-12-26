@@ -435,6 +435,8 @@ export interface Snapshot {
   counts: Record<string, number>;
   settings: Settings;
   shelf: import("./shelf").ShelfSummary;
+  /** Preprints known to be published and not decided on yet; whether some are being replaced now. */
+  published: { count: number; replacing: boolean };
   genealogies: import("./genealogy").GenealogySummary[];
   researches: import("./research").ResearchSummary[];
   screening: import("./screening").ScreeningSnapshot;

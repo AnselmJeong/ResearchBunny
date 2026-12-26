@@ -259,6 +259,9 @@ async function command(name: Command, input: any): Promise<any> {
     case "chatOpenSource":
       await Utils.openExternal(await rpc<string>("chatSourceUrl", args));
       return;
+    case "publishedOpen":
+      await Utils.openExternal(await rpc<string>("publishedUrl", args));
+      return;
     case "openExternal": {
       if (args.kind === "data-folder") {
         await Utils.openPath(libraryRoot);
