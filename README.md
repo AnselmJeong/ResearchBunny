@@ -6,7 +6,7 @@
 
 ## 설치와 실행
 
-0.3.0은 Electrobun 1.18.1 + Bun 1.3.8 + macOS 기본 WebKit으로 실행합니다. Chromium/CEF를 포함하지 않습니다.
+Electrobun 1.18.1 + Bun 1.4.5 + macOS 기본 WebKit으로 실행합니다. Chromium/CEF를 포함하지 않습니다.
 
 - 배포 DMG: `out/electrobun/stable-macos-arm64-ResearchBunny.dmg`
 - 앱: `build/stable-macos-arm64/ResearchBunny.app`
@@ -122,7 +122,7 @@ PDF 기본값은 앱 관리 폴더로 복사입니다. 기존 위치 연결과 �
 
 ## 개발과 검증
 
-Bun 1.3.8, npm, Xcode Command Line Tools가 있는 macOS 환경에서:
+Bun 1.4.5, npm, Xcode Command Line Tools가 있는 macOS 환경에서:
 
 ```sh
 npm ci
@@ -135,7 +135,7 @@ bun run test:desktop
 bun run test:live
 ```
 
-개발에는 Bun 1.3.8, npm, Xcode Command Line Tools가 필요합니다. `npm ci`는 고정된 의존성을 설치합니다. `bun run package`는 WebKit 앱·로컬 서명·DMG를 생성합니다. 배포 앱은 Bun·SQLite·PDF 처리 리소스를 포함하므로 사용자의 Node/Python/PATH에 의존하지 않습니다.
+개발에는 Bun 1.4.5, npm, Xcode Command Line Tools가 필요합니다. `npm ci`는 고정된 의존성을 설치합니다. `bun run package`는 WebKit 앱·로컬 서명·DMG를 생성합니다. 배포 앱은 Bun·SQLite·PDF 처리 리소스를 포함하므로 사용자의 Node/Python/PATH에 의존하지 않습니다.
 
 `test:desktop`은 패키지의 압축이 풀린 상태에서 번들 런타임·PDF 추출·저장·내보내기·백업/복원을 검사합니다. WKWebView와 macOS 파일 대화상자는 별도로 실제 앱에서 확인합니다. 전환 내용과 검증 범위는 [마이그레이션 기록](docs/electrobun-migration.md)을 참고하세요.
 
