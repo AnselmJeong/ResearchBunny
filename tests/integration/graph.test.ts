@@ -700,7 +700,7 @@ test("lanes that cite each other sit together, and year labels thin out when zoo
 test("a graph refresh updates flow roles and main path on nodes and links already drawn", () => {
   const cy = cytoscape({ headless: true });
   try {
-    const nodes = [{ data: { id: "a" }, classes: "role-leaf outside" }, { data: { id: "b" } }];
+    const nodes = [{ data: { id: "a" }, classes: "role-leaf outside hollow" }, { data: { id: "b" } }];
     reconcileGraph(cy, [...nodes, { data: { id: "a-b", source: "a", target: "b" }, classes: "flow-path" }]);
     cy.$id("a").addClass("found");
     reconcileGraph(cy, [{ data: { id: "a" }, classes: "role-trunk saved" }, nodes[1], { data: { id: "a-b", source: "a", target: "b" }, classes: "" }]);

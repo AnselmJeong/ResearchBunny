@@ -3482,6 +3482,15 @@ html[data-theme="dark"] .selection-bar .primary {
 .flow-lane[aria-pressed="true"] { border-color: var(--accent); font-weight: 600; }
 .graph-edge-key.path { border-top: 4px solid var(--graph-path); }
 .graph-key.outside { background: transparent; border: 1.5px dashed var(--graph-outside); }
+.graph-key.held { background: var(--muted); }
+.graph-key.hollow { background: transparent; border: 2px solid var(--muted); }
+.graph-key.hollow.by-state { border-color: var(--graph-candidate); }
+.flow-legend { display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 6px 22px; margin: 0; }
+.flow-legend > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.flow-legend dt { font-weight: 600; color: var(--text); }
+.flow-legend dd { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--text); }
+.flow-legend small { font-size: 10.5px; color: var(--muted); }
+.flow-legend .graph-key, .flow-legend .flow-key { flex-shrink: 0; }
 .flow-key { width: 11px; height: 11px; background: var(--muted); }
 .flow-key.root { clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
 .flow-key.trunk { clip-path: polygon(25% 5%, 75% 5%, 100% 50%, 75% 95%, 25% 95%, 0 50%); }

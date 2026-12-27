@@ -22,7 +22,7 @@ export function capturePositions(instance: Core): GraphPositions {
 /** Classes a definition decides; the rest (hover, search, dimming) belong to the live graph. */
 const MANAGED_CLASSES = [
   "questionable", "seed", "saved", "color-mapped",
-  "outside", "role-root", "role-trunk", "role-leaf", "flow-quiet", "flow-path",
+  "outside", "hollow", "role-root", "role-trunk", "role-leaf", "flow-quiet", "flow-path",
 ];
 
 /** Keep existing node objects alive so selection/inspection cannot interrupt a drag. */
