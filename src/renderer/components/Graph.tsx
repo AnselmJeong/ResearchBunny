@@ -38,7 +38,16 @@ const ROLE_HELP: Record<FlowRole, string> = {
   trunk: "잎에서 뿌리로 가는 인용 경로가 가장 많이 지나는 문헌입니다.",
   leaf: "최근 6년 안에 나왔고 여기서는 아직 인용되지 않았으며, 인용을 따라가면 여러 뿌리에 닿는 문헌입니다.",
 };
+/** The same in a few words, for the legend. */
+const ROLE_NOTE: Record<FlowRole, string> = {
+  root: "여러 논문이 딛고 선 출발점",
+  trunk: "뿌리와 최신 논문을 잇는 길목",
+  leaf: "아직 인용되지 않은 최신 논문",
+};
+/** In the archive or on the shelf: the flow view fills these and leaves the rest hollow. */
+const held = (work: WorkView) => work.state.screening === "included" || !!work.shelf;
 const NO_OUTSIDE: OutsideWorks["works"] = [];
+const NO_IDS: string[] = [];
 /** What a paper outside the scope is to the user. */
 const outsideStatus = (work: WorkView) =>
   work.state.screening === "included" ? "아카이브에 있음 · 현재 범위 밖"
@@ -125,6 +134,54 @@ function GraphTooltip({ work, hover, area, status, place, inGraph, rank, cluster
       {place && <span>{place}</span>}
       <span className="graph-tooltip-status">{status}</span>
     </div>
+  );
+}
+
+/** The flow view's symbols, one meaning per row: shape is the role, fill is having the paper, a dashed outline is the scope. */
+function FlowLegend({ display, roles, outsideCount, seeds, byState }: {
+  display: WorkView[];
+  roles: Map<string, FlowRole>;
+  outsideCount: number;
+  seeds: string[];
+  /** Colour shows library state; otherwise it means something else and the keys stay grey. */
+  byState: boolean;
+}) {
+  const counts = { root: 0, trunk: 0, leaf: 0 };
+  for (const role of roles.values()) counts[role]++;
+  return (
+    <dl className="flow-legend" aria-label="흐름 보기 기호">
+      <div>
+        <dt>모양</dt>
+        {(["root", "trunk", "leaf"] as const).map((role) => (
+          <dd key={role} title={ROLE_HELP[role]}>
+            <i className={`flow-key ${role}`} />{ROLE_LABEL[role]} {counts[role]}편<small>{ROLE_NOTE[role]}</small>
+          </dd>
+        ))}
+        <dd><i className="graph-key held" />그 밖의 논문</dd>
+      </div>
+      <div>
+        <dt>채움</dt>
+        {byState ? <>
+          {display.some((work) => work.state.screening === "included") && <dd><i className="graph-key saved" />아카이브에 저장됨</dd>}
+          {display.some((work) => work.state.screening !== "included" && work.shelf) && <dd><i className="graph-key candidate" />서고에만 있음</dd>}
+          {display.some((work) => seeds.includes(work.id)) && <dd><i className="graph-key seed" />초기 seed</dd>}
+        </> : <dd><i className="graph-key held" />아카이브나 서고에 있음</dd>}
+        {display.some((work) => !held(work)) && <dd><i className={`graph-key hollow${byState ? " by-state" : ""}`} />빈 기호 · 아카이브·서고에 없음</dd>}
+      </div>
+      {outsideCount > 0 && (
+        <div>
+          <dt>테두리</dt>
+          <dd title="지금 범위의 여러 논문이 인용하지만 범위에는 없는 논문입니다.">
+            <i className="graph-key outside" />점선 · 범위 밖 핵심 문헌 {outsideCount}편
+          </dd>
+        </div>
+      )}
+      <div>
+        <dt>선</dt>
+        <dd title="이 범위의 인용 경로가 가장 많이 지나는 한 줄기입니다."><i className="graph-edge-key path" />주 경로</dd>
+        <dd title="오른쪽의 나중 논문이 왼쪽의 앞선 논문을 인용한 기록입니다."><i className="graph-edge-key" />인용</dd>
+      </div>
+    </dl>
   );
 }
 
@@ -280,7 +337,12 @@ export function Graph({
   const [query, setQuery] = useState(""),
     [cursor, setCursor] = useState(-1);
   /** Cytoscape-side handlers the React effects call; set while the instance lives. */
-  const graphApi = useRef<{ drawLabels: () => void; scheduleLabels: () => void; endHover: () => void } | null>(null);
+  const graphApi = useRef<{
+    drawLabels: () => void;
+    scheduleLabels: () => void;
+    hoverSpot: () => { x: number; y: number } | null;
+    keepHover: (spot: { x: number; y: number } | null) => void;
+  } | null>(null);
   const outsideWorks = useMemo(() => {
     if (!timeline || !showOutside || !outside) return NO_OUTSIDE;
     const ids = new Set(listed.map((work) => work.id));
@@ -512,6 +574,7 @@ export function Graph({
         { selector: ".role-root", style: { shape: "round-diamond" } },
         { selector: ".role-trunk", style: { shape: "round-hexagon" } },
         { selector: ".role-leaf", style: { shape: "round-triangle" } },
+        { selector: "node.hollow", style: { "border-width": 3.5 } },
         {
           selector: "node.outside",
           style: { "border-style": "dashed", "border-width": 4 },
@@ -642,9 +705,16 @@ export function Graph({
         .style({ "background-color": token("--graph-seed") })
         .selector("node.color-mapped")
         .style({ "background-color": "data(mappedColor)" })
-        // A paper outside the scope is an outline: there, but not held.
+        // In the flow view a paper the user does not have is an outline in the colour it would be filled with.
+        .selector("node.hollow")
+        .style({ "background-color": token("--panel"), "border-color": token("--graph-candidate") })
+        .selector("node.hollow.seed")
+        .style({ "border-color": token("--graph-seed") })
+        .selector("node.hollow.color-mapped")
+        .style({ "border-color": "data(mappedColor)" })
+        // A dashed outline marks a paper outside the scope, whether or not the user has it.
         .selector("node.outside")
-        .style({ "background-color": token("--panel"), "border-color": token("--graph-outside") })
+        .style({ "border-color": token("--graph-outside") })
         .selector("node:selected")
         .style({
           "border-color": token("--text"),
@@ -747,7 +817,20 @@ export function Graph({
       setHover(null);
       scheduleLabels();
     };
-    graphApi.current = { drawLabels, scheduleLabels, endHover };
+    /** Where the previewed paper is on screen, to tell after a rebuild whether it is still under the pointer. */
+    const hoverSpot = () => {
+      const node = hoverId.current ? instance.getElementById(hoverId.current) : null;
+      return node?.nonempty() ? { ...node.renderedPosition() } : null;
+    };
+    /** Cytoscape reports a pointer entering a node only once, so a preview closed by a rebuild would not come back. */
+    const keepHover = (spot: { x: number; y: number } | null) => {
+      if (!hoverId.current) return;
+      const node = instance.getElementById(hoverId.current);
+      const at = node.nonempty() ? node.renderedPosition() : null;
+      if (spot && at && Math.hypot(at.x - spot.x, at.y - spot.y) <= node.renderedWidth() / 2) startHover(node);
+      else endHover();
+    };
+    graphApi.current = { drawLabels, scheduleLabels, hoverSpot, keepHover };
     instance.on("tap", "node", (e) =>
       callbacks.current.onInspect(e.target.id()),
     );
@@ -822,8 +905,8 @@ export function Graph({
     const instance = cy.current;
     if (!instance) return;
     syncing.current = true;
-    // A rebuilt graph ends any hover preview; the next pointer move starts a fresh one.
-    graphApi.current?.endHover();
+    // Background jobs rebuild the graph every few seconds; the paper being read must not close each time.
+    const hoverSpot = graphApi.current?.hoverSpot() ?? null;
 
     const paperLabel = (w: WorkView) =>
       `${w.authors[0]?.split(",")[0] || w.title.slice(0, 20)} · ${w.year || "연도 미상"}`;
@@ -845,10 +928,11 @@ export function Graph({
       position: positions[w.id],
       classes: [
         outsideIds.has(w.id) ? "outside" : "",
+        flow && !held(w) ? "hollow" : "",
         flow?.roles.has(w.id) ? `role-${flow.roles.get(w.id)}` : "",
         seeds.includes(w.id) ? "seed" : "",
         w.state.screening === "included" ? "saved" : "",
-        !outsideIds.has(w.id) && (colorBy === "year" || colorBy === "cluster" || (colorBy === "group" && (byFolder || w.state.screening === "included"))) ? "color-mapped" : "",
+        (!outsideIds.has(w.id) || held(w)) && (colorBy === "year" || colorBy === "cluster" || (colorBy === "group" && (byFolder || w.state.screening === "included"))) ? "color-mapped" : "",
       ].join(" "),
     }));
     // Each step of the main path is a citation: the newer paper cites the one before it.
@@ -913,6 +997,7 @@ export function Graph({
     }
     for (const id of selected) instance.getElementById(id).select();
     syncing.current = false;
+    graphApi.current?.keepHover(hoverSpot);
     // Labels in the same task as the rebuild, so no frame shows the graph unlabelled.
     graphApi.current?.drawLabels();
     // Selection and position updates must not recompute layout.
@@ -1045,7 +1130,9 @@ export function Graph({
             outsideIds.has(hovered.id) ? `이 범위에서 ${outside?.cited[hovered.id] ?? 0}편이 인용` : "",
             contextIds.includes(hovered.id) ? "출발 문헌" : "",
             seeds.includes(hovered.id) ? "초기 seed" : "",
-            outsideIds.has(hovered.id) ? outsideStatus(hovered) : SCREENING_LABEL[hovered.state.screening],
+            outsideIds.has(hovered.id) ? outsideStatus(hovered)
+              : flow && hovered.shelf && hovered.state.screening === "pending" ? "서고에만 있음"
+                : SCREENING_LABEL[hovered.state.screening],
           ].filter(Boolean).join(" · ")}
         />
       )}
@@ -1344,50 +1431,54 @@ export function Graph({
             연도 미상
           </span>
         )}
-        {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => seeds.includes(work.id)) && (
-          <span>
-            <i className="graph-key seed" />
-            초기 seed
-          </span>
+        {flow && (
+          <FlowLegend
+            display={display}
+            roles={flow.roles}
+            outsideCount={outsideCount}
+            seeds={colorBy === "state" ? seeds : NO_IDS}
+            byState={colorBy === "state"}
+          />
         )}
-        {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "included") && (
-          <span>
-            <i className="graph-key saved" />
-            아카이브에 저장됨
-          </span>
-        )}
-        {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "pending") && (
-          <span>
-            <i className="graph-key candidate" />
-            미저장 후보
-          </span>
-        )}
-        {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "excluded") && (
-          <span>
-            <i className="graph-key candidate" />
-            제외 문헌
-          </span>
-        )}
-        {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "trash") && (
-          <span>
-            <i className="graph-key candidate" />
-            휴지통 문헌
-          </span>
-        )}
-        {flow && <>
-          <span title="이 범위의 인용 경로가 가장 많이 지나는 한 줄기입니다."><i className="graph-edge-key path" />주 경로</span>
-          {(["root", "trunk", "leaf"] as const).map((role) => (
-            <span key={role} title={ROLE_HELP[role]}>
-              <i className={`flow-key ${role}`} />{ROLE_LABEL[role]} {[...flow.roles.values()].filter((value) => value === role).length}편
+        {!flow && <>
+          {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => seeds.includes(work.id)) && (
+            <span>
+              <i className="graph-key seed" />
+              초기 seed
             </span>
-          ))}
-          {outsideCount > 0 && <span><i className="graph-key outside" />범위 밖 핵심 문헌</span>}
+          )}
+          {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "included") && (
+            <span>
+              <i className="graph-key saved" />
+              아카이브에 저장됨
+            </span>
+          )}
+          {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "pending") && (
+            <span>
+              <i className="graph-key candidate" />
+              미저장 후보
+            </span>
+          )}
+          {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "excluded") && (
+            <span>
+              <i className="graph-key candidate" />
+              제외 문헌
+            </span>
+          )}
+          {colorBy !== "year" && colorBy !== "cluster" && display.some((work) => work.state.screening === "trash") && (
+            <span>
+              <i className="graph-key candidate" />
+              휴지통 문헌
+            </span>
+          )}
         </>}
         {timeline && showOutside && outside?.notices.map((notice) => <span key={notice} className="warning-text">{notice}</span>)}
-        <span>
-          <i className="graph-edge-key citation" />
-          인용 기록 → 인용된 문헌
-        </span>
+        {!flow && (
+          <span>
+            <i className="graph-edge-key citation" />
+            인용 기록 → 인용된 문헌
+          </span>
+        )}
         <span title={SIZE_LEGEND[sizeMode].help}>{SIZE_LEGEND[sizeMode].text}</span>
         {similarity && !timeline && (
           <span>

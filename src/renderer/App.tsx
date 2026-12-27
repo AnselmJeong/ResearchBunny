@@ -1,5 +1,5 @@
 import { ABSTRACT_CONTEXT } from "../shared/chat";
-import type { Attachment } from "../shared/types";
+import type { ArchiveTopic, Attachment } from "../shared/types";
 import { resultWindow } from "../shared/graph";
 import { refreshQueue } from "../shared/refresh-queue";
 import { lazy, Suspense, useState, useEffect, useCallback, useRef, useMemo } from "react";
@@ -605,6 +605,9 @@ export function App() {
     () => snapshot?.seeds?.ids || [],
     [snapshot?.seeds?.id],
   );
+  // Every snapshot brings the same topics as a new array; the graph rebuilds only when they differ.
+  const topicsKey = JSON.stringify(snapshot?.classification.topics ?? []);
+  const graphTopics = useMemo<ArchiveTopic[]>(() => JSON.parse(topicsKey), [topicsKey]);
   const graphWorks = useMemo(
     () => [...(list.context || []), ...list.works],
     [list.context, list.works],
@@ -2520,7 +2523,7 @@ export function App() {
                   ) : (
                     <Graph
                       works={graphWorks}
-                      topics={snapshot.classification.topics}
+                      topics={graphTopics}
                       subfolders={list.subfolders}
                       resultTotal={list.total}
                       connected={list.graph?.connected}
