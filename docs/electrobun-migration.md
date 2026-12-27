@@ -65,3 +65,11 @@ bun run test:desktop
 UI QA는 `RESEARCHBUNNY_BUILD_QA_ROOT="$PWD/.qa/ui" bun run build`로 전용 식별자의 QA 앱을 만든 뒤 실행할 수 있습니다. 일반 릴리스에는 이 변수를 지정하지 마세요. QA 자료를 `out/electrobun`에 두면 패키징 과정에서 정리되므로 `.qa`를 사용합니다.
 
 기존 Electron용 CDP 자동화 스크립트는 WKWebView에 적용되지 않아 제거했습니다. UI 전체 회귀 자동화를 대체한 것으로 주장하지 않으며, 이번 전환은 서비스 통합 시험·패키지 실행 시험·실제 네이티브 UI 확인을 조합해 검증했습니다.
+
+## Bun 1.4.5로 올림 (2026-12-27)
+
+앱이 가끔 CPU를 100% 쓰면서 멈추고 ⌘Q와 종료 요청에 반응하지 않았습니다. Bun 1.4.0 이전에는 다른 스레드에서 부르는 콜백(`threadsafe: true`)이 메모리 정리용 목록을 망가뜨릴 수 있습니다([oven-sh/bun PR 31332](https://github.com/oven-sh/bun/pull/31332)). Electrobun은 창 이벤트와 화면 요청을 모두 이런 콜백으로 앱에 전달합니다.
+
+- `bunVersion`을 1.4.0보다 낮추지 않습니다.
+- Bun 1.4는 콜백의 `cstring` 인자를 주소가 아니라 문자열로 넘깁니다. Electrobun 1.18.1은 주소를 기대하므로, 빌드할 때 `scripts/electrobun-strings.ts`가 문자열을 읽는 자리를 바꿉니다. 자리 수가 달라지면 빌드가 멈춥니다. Electrobun 2로 옮길 때 이 처리를 뺄 수 있는지 확인합니다.
+- `@types/bun`은 1.3.8로 둡니다. 1.4.5의 타입으로는 Electrobun 1.18.1에 들어 있는 TypeScript 소스가 검사를 통과하지 못합니다.

@@ -1,5 +1,6 @@
 import type { ElectrobunConfig } from "electrobun";
 import pkg from "./package.json";
+import { electrobunStrings } from "./scripts/electrobun-strings";
 const qaRoot = process.env.RESEARCHBUNNY_BUILD_QA_ROOT;
 export default {
   app: {
@@ -14,6 +15,7 @@ export default {
     bun: {
       entrypoint: "src/main/index.ts",
       minify: true,
+      plugins: [electrobunStrings],
       ...(qaRoot
         ? {
             define: {
@@ -23,7 +25,8 @@ export default {
           }
         : {}),
     },
-    bunVersion: "1.3.8",
+    // Not below 1.4.0: see scripts/electrobun-strings.ts.
+    bunVersion: "1.4.5",
     copy: {
       "dist/renderer": "views/main",
       "dist/runtime": "runtime",
