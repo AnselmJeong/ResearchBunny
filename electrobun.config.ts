@@ -41,7 +41,7 @@ export default {
       icons: "assets/icon.iconset",
     },
   },
-  scripts: { postBuild: "scripts/sign.ts", postWrap: "scripts/sign.ts" },
+  scripts: { postBuild: "scripts/sign.ts", postWrap: "scripts/sign.ts", postPackage: "scripts/make-dmg.ts" },
   release: { generatePatch: false },
   runtime: { exitOnLastWindowClosed: true },
 } satisfies ElectrobunConfig;
