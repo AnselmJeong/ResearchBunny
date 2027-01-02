@@ -8,9 +8,9 @@
 
 Electrobun 1.18.1 + Bun 1.4.5 + macOS 기본 WebKit으로 실행합니다. Chromium/CEF를 포함하지 않습니다.
 
-- 배포 파일: `out/electrobun/stable-macos-arm64-ResearchBunny.app.tar.zst` (실제 앱. `tar --zstd -xf`로 풉니다)
+- 배포 DMG: `out/electrobun/ResearchBunny-<버전>-arm64.dmg` (실제 앱)
 - 앱: `build/stable-macos-arm64/ResearchBunny.app`
-- 배포 파일을 풀어 나온 앱을 Applications로 복사한 뒤 실행하세요. `build/`의 앱은 첫 실행 때 번들 압축을 푸는 래퍼이며, 같은 래퍼가 들어가는 Electrobun DMG는 만들지 않습니다.
+- DMG의 앱을 Applications로 복사한 뒤 실행하세요. `build/`의 앱은 첫 실행 때 번들 압축을 푸는 래퍼이므로 배포하지 않습니다.
 - 로컬 ad-hoc 서명입니다. Developer ID 서명과 Apple 공증은 하지 않았습니다.
 - macOS Apple Silicon에서 검증했습니다. Intel과 다른 OS는 이번 전환 범위에 포함하지 않습니다.
 - Electron 버전은 종료하고 새 앱을 실행하세요. 기존 라이브러리 경로와 SQLite 형식은 유지합니다.
@@ -135,7 +135,7 @@ bun run test:desktop
 bun run test:live
 ```
 
-개발에는 Bun 1.4.5, npm, Xcode Command Line Tools가 필요합니다. `npm ci`는 고정된 의존성을 설치합니다. `bun run package`는 WebKit 앱·로컬 서명·배포용 `.app.tar.zst`를 생성합니다. 배포 앱은 Bun·SQLite·PDF 처리 리소스를 포함하므로 사용자의 Node/Python/PATH에 의존하지 않습니다.
+개발에는 Bun 1.4.5, npm, Xcode Command Line Tools가 필요합니다. `npm ci`는 고정된 의존성을 설치합니다. `bun run package`는 WebKit 앱·로컬 서명·DMG를 생성합니다. 배포 앱은 Bun·SQLite·PDF 처리 리소스를 포함하므로 사용자의 Node/Python/PATH에 의존하지 않습니다.
 
 `test:desktop`은 패키지의 압축이 풀린 상태에서 번들 런타임·PDF 추출·저장·내보내기·백업/복원을 검사합니다. WKWebView와 macOS 파일 대화상자는 별도로 실제 앱에서 확인합니다. 전환 내용과 검증 범위는 [마이그레이션 기록](docs/electrobun-migration.md)을 참고하세요.
 
