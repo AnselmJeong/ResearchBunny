@@ -33,6 +33,7 @@ export default {
       "dist/native": "native",
     },
     mac: {
+      createDmg: false,
       codesign: true,
       bundleCEF: false,
       bundleWGPU: false,
